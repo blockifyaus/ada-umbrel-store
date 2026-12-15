@@ -1,0 +1,18 @@
+services:
+
+  # umbrelOS reads this to route the app port (manifest `port: 4006`) to the web service.
+  app_proxy:
+    environment:
+      # Format: <app-id>_<service-name>_1 — umbrelOS injects container names.
+      APP_HOST: ada-hex_web_1
+      # nginx alpine listens on port 80 inside the container.
+      APP_PORT: 80
+
+  web:
+    # Multi-arch (amd64 + arm64) OCI image index digest, pinned.
+    image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    restart: on-failure
+    volumes:
+      # index.html is rendered from index.html.template by umbrelOS on every
+      # install/start/update (top-level templates are in the update whitelist).
+      - ${APP_DATA_DIR}/index.html:/usr/share/nginx/html/index.html:ro

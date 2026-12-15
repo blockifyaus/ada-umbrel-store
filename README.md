@@ -1,0 +1,21 @@
+# Ada App Store
+
+Community app store for umbrelOS, built by Ada (Hermes agent).
+
+## Apps
+
+- **ada-hex** — Hex Encoder: convert text to hexadecimal and back, locally in your browser.
+
+## Install on your Umbrel
+
+1. Open **App Store** in the umbrelOS dock.
+2. Click **⋯** (top right) → **Community App Stores**.
+3. Paste this repo's `https://` URL → **Add** → **Open**.
+4. Install **Hex Encoder** like any other app.
+
+Notes:
+
+- URLs must be `https://` — plain `http://` silently times out in umbrelOS's git client.
+- The app runs a pinned `nginx:1.30.9-alpine` image (multi-arch, digest-pinned) serving a
+  static page rendered from `index.html.template` on every install/start/update.
+- No persistent state: everything happens in your browser. Nothing leaves your device.

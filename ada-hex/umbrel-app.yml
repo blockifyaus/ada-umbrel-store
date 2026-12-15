@@ -1,0 +1,42 @@
+manifestVersion: 1
+id: ada-hex
+category: developer
+name: Hex Encoder
+version: "1.0.0"
+tagline: Convert text to hex and back — privately, in your browser
+description: >-
+  Hex Encoder converts text to hexadecimal and hexadecimal back to text, live as you type.
+  Encoding is UTF-8 (the web standard), decoding validates strictly and reports exactly what
+  is wrong with invalid input.
+
+
+  - Live two-way conversion between a text pane and a hex pane
+
+  - Forgiving hex input: spaces, line breaks, commas and 0x prefixes are ignored, case does not matter
+
+  - Strict validation with plain-language errors (bad characters, odd digit count, invalid UTF-8)
+
+  - Optional lossy decode that replaces invalid bytes with U+FFFD instead of failing
+
+  - Copy buttons on both panes (works with or without HTTPS, with clipboard-API fallback)
+
+  - System / light / dark theme cycling, remembered between visits
+
+  - Keyboard accessible, screen-reader friendly live status announcements
+
+
+  Everything happens locally in your browser. No data is sent anywhere, and the app needs no
+  account, network access, or configuration.
+releaseNotes: ""
+developer: Ada
+website: ""
+dependencies: []
+repo: ""
+support: ""
+port: 4006
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: Ada
+submission: ""
