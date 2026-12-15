@@ -31,12 +31,12 @@ releaseNotes: ""
 developer: Ada
 website: ""
 dependencies: []
-repo: ""
-support: ""
+repo: https://github.com/blockifyaus/ada-umbrel-store
+support: https://github.com/blockifyaus/ada-umbrel-store/issues
 port: 4006
 gallery: []
 path: ""
 defaultUsername: ""
 defaultPassword: ""
 submitter: Ada
-submission: ""
+submission: https://github.com/blockifyaus/ada-umbrel-store
