@@ -14,8 +14,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="Convert text to hexadecimal and back, locally in your browser.">
+<meta name="theme-color" content="#f4f5f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#14161a" media="(prefers-color-scheme: dark)">
 <title>Hex Encoder</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232a6f4f'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='14' font-weight='bold' text-anchor='middle' fill='white'%3E0x%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232a6f4f'/%3E%3Cpolygon points='27,16 21.5,25.5 10.5,25.5 5,16 10.5,6.5 21.5,6.5' fill='none' stroke='white' stroke-width='2'/%3E%3Ctext x='16' y='20' font-family='monospace' font-size='10' font-weight='bold' text-anchor='middle' fill='white'%3E0x%3C/text%3E%3C/svg%3E">
 <script>
 // Apply the saved theme before first paint to avoid a flash of the wrong theme.
 (function () {
@@ -63,11 +65,15 @@ header {
   align-items: center;
   justify-content: space-between;
 }
-h1 { font-size: 1.35rem; margin: 0; letter-spacing: 0.01em; }
-h1 .hexmark {
-  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  color: var(--accent);
+h1 {
+  font-size: 1.35rem;
+  margin: 0;
+  letter-spacing: 0.01em;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
 }
+.logo { width: 1.6rem; height: 1.6rem; border-radius: 5px; flex: none; }
 
 button {
   font: inherit;
@@ -133,6 +139,20 @@ textarea:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
   min-height: 1.4em;
 }
 
+.chips { display: inline-flex; gap: 0.4rem; }
+.chip {
+  font: inherit;
+  font-size: 0.8rem;
+  color: var(--text);
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.15rem 0.65rem;
+  cursor: pointer;
+}
+.chip:hover { border-color: var(--accent); }
+.chip[hidden] { display: none; }
+
 .bubble {
   position: absolute;
   top: calc(100% + 6px);
@@ -179,11 +199,19 @@ footer {
   color: var(--muted);
   font-size: 0.82rem;
 }
+footer a { color: var(--accent); }
 </style>
 </head>
 <body>
 <header>
-  <h1><span class="hexmark">0x</span> Hex Encoder</h1>
+  <h1>
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <rect width="32" height="32" rx="7" fill="#2a6f4f"/>
+      <polygon points="27,16 21.5,25.5 10.5,25.5 5,16 10.5,6.5 21.5,6.5" fill="none" stroke="#ffffff" stroke-width="2"/>
+      <text x="16" y="20" font-family="ui-monospace, Consolas, monospace" font-size="10" font-weight="bold" text-anchor="middle" fill="#ffffff">0x</text>
+    </svg>
+    Hex Encoder
+  </h1>
   <div class="toolbar">
     <button type="button" id="theme" aria-label="Theme: system. Activate to switch theme.">Theme: system</button>
     <button type="button" id="clear">Clear</button>
@@ -207,7 +235,13 @@ footer {
       <textarea id="text" spellcheck="false" autocomplete="off"
         placeholder="Type or paste text here…"
         aria-describedby="text-info"></textarea>
-      <div class="meta"><span id="text-info">0 characters · 0 bytes</span></div>
+      <div class="meta">
+        <span id="text-info">0 characters · 0 bytes</span>
+        <span class="chips">
+          <button type="button" id="decode-hint" class="chip" hidden>Looks like hex — decode</button>
+          <button type="button" id="undo-decode" class="chip" hidden>Undo</button>
+        </span>
+      </div>
     </section>
 
     <section class="pane" aria-labelledby="hex-label">
@@ -234,7 +268,7 @@ footer {
 </main>
 
 <footer>
-  <p>Everything happens locally in your browser. Nothing is sent anywhere. Theme preference is stored on this device only.</p>
+  <p>ada-hex v1.1.0 — everything happens locally in your browser. Nothing is sent anywhere. Theme preference is stored on this device only. <a href="https://github.com/blockifyaus/ada-umbrel-store">Source</a></p>
 </footer>
 
 <script>
@@ -248,6 +282,9 @@ footer {
   var statusEl = document.getElementById('status');
   var lossyEl = document.getElementById('lossy');
   var themeBtn = document.getElementById('theme');
+  var decodeBtn = document.getElementById('decode-hint');
+  var undoBtn = document.getElementById('undo-decode');
+  var lastText = '';
 
   var encoder = new TextEncoder();
   var HEX_UPPER = '0123456789ABCDEF';
@@ -292,11 +329,19 @@ footer {
     textInfo.textContent = chars + (chars === 1 ? ' character' : ' characters') + ' · ' + bytes.length + (bytes.length === 1 ? ' byte' : ' bytes') + ' (UTF-8)';
   }
 
+  // Suggest decoding whenever the TEXT pane holds something that parses as at
+  // least one hex byte — e.g. pasted "48656C6C6F" into the text box.
+  function updateDecodeHint() {
+    var parsed = parseHex(textEl.value);
+    decodeBtn.hidden = !(parsed.ok && parsed.bytes.length >= 1);
+  }
+
   function updateFromText() {
     var bytes = encoder.encode(textEl.value);
     hexEl.value = hexFromBytes(bytes);
     hexInfo.textContent = bytes.length + (bytes.length === 1 ? ' byte' : ' bytes');
     refreshTextInfo(bytes);
+    updateDecodeHint();
     setStatus('');
   }
 
@@ -321,10 +366,12 @@ footer {
     textEl.value = text;
     hexInfo.textContent = parsed.bytes.length + (parsed.bytes.length === 1 ? ' byte' : ' bytes');
     refreshTextInfo(encoder.encode(text));
+    updateDecodeHint();
     setStatus('');
   }
 
   function onTextInput() {
+    undoBtn.hidden = true; // manual edits invalidate a pending undo
     var size = textEl.value.length + hexEl.value.length;
     if (size > 20000) {
       clearTimeout(debounceTimer);
@@ -347,6 +394,39 @@ footer {
   textEl.addEventListener('input', onTextInput);
   hexEl.addEventListener('input', onHexInput);
   lossyEl.addEventListener('change', updateFromHex);
+
+  // Decode chip: turn hex-like content in the TEXT pane into text, with undo.
+  decodeBtn.addEventListener('click', function () {
+    var parsed = parseHex(textEl.value);
+    if (!parsed.ok) {
+      decodeBtn.hidden = true;
+      return;
+    }
+    var text;
+    try {
+      text = new TextDecoder('utf-8', { fatal: !lossyEl.checked }).decode(parsed.bytes);
+    } catch (e) {
+      text = null;
+    }
+    if (text === null) {
+      setStatus('These bytes are not valid UTF-8. Fix the hex, or tick “decode anyway” below the panes to replace bad bytes with \uFFFD.', true);
+      return;
+    }
+    lastText = textEl.value;
+    textEl.value = text;
+    updateFromText();
+    undoBtn.hidden = false;
+    setStatus('Decoded ' + parsed.bytes.length + (parsed.bytes.length === 1 ? ' byte' : ' bytes') + ' into text.', false);
+  });
+
+  undoBtn.addEventListener('click', function () {
+    if (lastText) {
+      textEl.value = lastText;
+      updateFromText();
+    }
+    lastText = '';
+    undoBtn.hidden = true;
+  });
 
   // Clipboard: prefer the async Clipboard API (secure contexts only),
   // fall back to the legacy copy path so this works over plain HTTP too.
@@ -416,6 +496,9 @@ footer {
   document.getElementById('clear').addEventListener('click', function () {
     textEl.value = '';
     hexEl.value = '';
+    lastText = '';
+    undoBtn.hidden = true;
+    decodeBtn.hidden = true;
     refreshTextInfo(new Uint8Array(0));
     hexInfo.textContent = '0 bytes';
     setStatus('');

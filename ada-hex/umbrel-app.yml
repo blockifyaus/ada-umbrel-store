@@ -2,7 +2,7 @@ manifestVersion: 1
 id: ada-hex
 category: developer
 name: Hex Encoder
-version: "1.0.0"
+version: "1.1.0"
 tagline: Convert text to hex and back — privately, in your browser
 description: >-
   Hex Encoder converts text to hexadecimal and hexadecimal back to text, live as you type.
@@ -11,6 +11,8 @@ description: >-
 
 
   - Live two-way conversion between a text pane and a hex pane
+
+  - Paste hex in either pane: the text pane offers a one-click "Looks like hex — decode" with undo
 
   - Forgiving hex input: spaces, line breaks, commas and 0x prefixes are ignored, case does not matter
 
@@ -27,14 +29,17 @@ description: >-
 
   Everything happens locally in your browser. No data is sent anywhere, and the app needs no
   account, network access, or configuration.
-releaseNotes: ""
+releaseNotes: "First public release: logo and branding, hex auto-detection with one-click decode and undo, store icon and screenshots."
 developer: Ada
 website: ""
 dependencies: []
 repo: https://github.com/blockifyaus/ada-umbrel-store
 support: https://github.com/blockifyaus/ada-umbrel-store/issues
 port: 4006
-gallery: []
+icon: https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-hex/icon.png
+gallery:
+  - https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-hex/gallery/light.png
+  - https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-hex/gallery/dark.png
 path: ""
 defaultUsername: ""
 defaultPassword: ""
