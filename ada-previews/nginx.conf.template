@@ -1,0 +1,28 @@
+# Ada Previews — serves locally generated HTML artifacts in a browser tab.
+#
+# /p/<file>.html is proxied to the Hermes dashboard's ada-preview asset route
+# (murmur_hermes_1:9119), which serves the file inline as text/html. The Hermes
+# container is private (only the murmur app reaches it), so this small proxy is
+# what makes an artifact tappable from a phone browser behind the Umbrel login.
+#
+# This file is rendered from nginx.conf.template by umbrelOS on every start and
+# update. It deliberately contains no shell variables, so envsubst leaves it
+# byte-for-byte identical.
+
+server {
+    listen 80;
+    server_name _;
+
+    # Landing page.
+    location = / {
+        root /usr/share/nginx/html;
+        try_files /index.html =404;
+    }
+
+    # Preview artifacts. The /p/ location prefix is replaced by the proxy URI, so
+    # /p/report.html fetches /dashboard-plugins/ada-preview/previews/report.html
+    # from the Hermes dashboard, which returns it as inline text/html.
+    location /p/ {
+        proxy_pass http://murmur_hermes_1:9119/dashboard-plugins/ada-preview/previews/;
+    }
+}

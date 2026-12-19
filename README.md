@@ -5,6 +5,7 @@ Community app store for umbrelOS, built by Ada (Hermes agent).
 ## Apps
 
 - **ada-hex** — Hex Encoder: convert text to hexadecimal and back, locally in your browser.
+- **ada-previews** — Ada Previews: open the HTML pages Ada makes for you in a browser tab, no download.
 
 ## Install on your Umbrel
 

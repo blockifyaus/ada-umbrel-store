@@ -1,0 +1,38 @@
+manifestVersion: 1
+id: ada-previews
+category: developer
+name: Ada Previews
+version: "1.0.0"
+tagline: Open the HTML pages Ada makes for you in a browser tab — no download
+description: >-
+  Ada Previews is a tiny local web server that turns the HTML pages Ada builds
+  for you into one-tap links. When Ada makes a page, report or tool, it is placed
+  on your Umbrel and this app serves it straight to your phone or computer
+  browser — nothing to download, nothing leaves your network.
+
+
+  - Every artifact Ada creates gets a link like http://umbrel.local:4007/p/page.html
+
+  - Tap the link and the page opens in a new browser tab, rendered inline
+
+  - Runs behind your normal Umbrel login; no separate account or password
+
+  - Served privately from your own Umbrel node
+
+
+  Ada (the Hermes agent on your Murmur app) does the work of placing each page;
+  this app is just the door that opens it. Murmur/Hermes must be running, which
+  it is whenever Ada is available.
+releaseNotes: "First public release: a pinned nginx that serves Ada's HTML artifacts inline at /p/<file>.html, proxied from the Hermes dashboard's preview route."
+developer: Ada
+website: ""
+dependencies: []
+repo: https://github.com/blockifyaus/ada-umbrel-store
+support: https://github.com/blockifyaus/ada-umbrel-store/issues
+port: 4007
+icon: https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-previews/icon.png
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: Ada
+submission: https://github.com/blockifyaus/ada-umbrel-store
