@@ -1,0 +1,2 @@
+# This file keeps the data/couchdb/ directory in git so umbrelOS has a place to
+# bind-mount CouchDB's database. It is empty on purpose.

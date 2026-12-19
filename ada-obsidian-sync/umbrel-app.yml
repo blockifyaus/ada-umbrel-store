@@ -1,0 +1,40 @@
+manifestVersion: 1
+id: ada-obsidian-sync
+category: productivity
+name: Obsidian Sync
+version: "1.0.0"
+tagline: Keep your Obsidian notes in sync across phone, Windows, and this Umbrel
+description: >-
+  Obsidian Sync keeps the notes in your Obsidian vault identical on every device
+  — your Android phone, your Windows PC, and this Umbrel — using the Self-hosted
+  LiveSync plugin and a private CouchDB database that lives entirely on your own
+  Umbrel.
+
+
+  - Changes sync in near real time: edit a note on your phone and it shows up on
+  your PC and the Umbrel within seconds.
+
+  - When the same note is edited on two devices, the latest edit wins.
+
+  - Your Umbrel holds a complete, always-current copy of the vault, so it doubles
+  as a local backup.
+
+  - Nothing leaves your network; sync runs over your LAN or Tailscale.
+
+
+  The Obsidian mobile app needs an HTTPS address for the database. The README in
+  the app store repo gives the one-line Tailscale Serve step that enables this.
+releaseNotes: ""
+developer: Ada
+website: ""
+dependencies: []
+repo: https://github.com/blockifyaus/ada-umbrel-store
+support: https://github.com/blockifyaus/ada-umbrel-store/issues
+port: 5984
+icon: https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-obsidian-sync/icon.png
+path: ""
+defaultUsername: "admin"
+defaultPassword: ""
+deterministicPassword: true
+submitter: Ada
+submission: https://github.com/blockifyaus/ada-umbrel-store

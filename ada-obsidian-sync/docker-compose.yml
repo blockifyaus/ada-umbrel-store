@@ -1,0 +1,25 @@
+services:
+
+  couchdb:
+    # Official CouchDB image, multi-arch (linux/arm64 + linux/amd64), digest-pinned.
+    image: couchdb:3.4@sha256:d9b6609989f1d47822e84005946cecc2fd49e4be5e4f35da960d4379f6c60de0
+    restart: on-failure
+    environment:
+      # Admin login for the LiveSync plugin. APP_PASSWORD is umbrelOS's stable
+      # per-install derived secret (manifest sets deterministicPassword so the
+      # value is shown in the app's Umbrel settings). Never hardcode it here.
+      COUCHDB_USER: admin
+      COUCHDB_PASSWORD: ${APP_PASSWORD}
+    volumes:
+      # The vault's sync state — bind-mounted from app data so it survives
+      # restarts and updates. Committed as data/couchdb/.gitkeep.
+      - ${APP_DATA_DIR}/data/couchdb:/opt/couchdb/data
+      # LiveSync-required CouchDB settings (CORS, auth, size limits), rendered
+      # from livesync.ini.template on every install/start/update and mounted read-only.
+      - ${APP_DATA_DIR}/livesync.ini:/opt/couchdb/etc/local.d/livesync.ini:ro
+    # Raw host port (no app_proxy): the Obsidian plugin is a companion client
+    # that cannot send Umbrel auth cookies, so it must reach CouchDB directly.
+    # This is the spec-sanctioned case for a raw port. CouchDB itself is
+    # password-protected (require_valid_user) and reachable only on your LAN/Tailscale.
+    ports:
+      - "5984:5984"
