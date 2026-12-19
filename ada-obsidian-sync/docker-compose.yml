@@ -4,6 +4,11 @@ services:
     # Official CouchDB image, multi-arch (linux/arm64 + linux/amd64), digest-pinned.
     image: couchdb:3.4@sha256:d9b6609989f1d47822e84005946cecc2fd49e4be5e4f35da960d4379f6c60de0
     restart: on-failure
+    # Run as umbrelOS's app-data uid (1000:1000) so the bind-mounted CouchDB data
+    # dir (owned 1000:1000 by umbrelOS) is writable. This is the uid the official
+    # LiveSync Traefik example uses; it avoids the 5984-ownership mismatch the raw
+    # Docker examples warn about.
+    user: "1000:1000"
     environment:
       # Admin login for the LiveSync plugin. APP_PASSWORD is umbrelOS's stable
       # per-install derived secret (manifest sets deterministicPassword so the
