@@ -21,16 +21,47 @@
   }
   .dot { display:inline-block; width:.6rem; height:.6rem; border-radius:50%;
          background:#3ddc84; margin-right:.45rem; vertical-align:1px; }
+  .btn {
+    display: inline-block; margin-top: .6rem; padding: .55rem .95rem;
+    border: 1px solid #3a414b; border-radius: .55rem; color: #e8eaed;
+    text-decoration: none; font-weight: 600; background: #1b1e24;
+  }
+  .btn:hover { border-color: #3ddc84; }
+  ul.files { list-style: none; margin: 1rem 0 0; padding: 0; }
+  ul.files li { margin: .3rem 0; }
+  ul.files a { color: #e8eaed; text-decoration: none; }
+  ul.files a:hover { color: #3ddc84; }
   .foot { margin-top: 1.2rem; font-size: .85rem; color: #6b7280; }
 </style>
 </head>
 <body>
   <div class="card">
     <h1><span class="dot"></span>Ada Previews</h1>
-    <p>This is the local preview server for pages Ada makes for you.</p>
-    <p>When Ada builds an HTML page, report or tool, it lands here and opens with a single tap &mdash; no download, no file transfer.</p>
-    <p>Links look like <code>&hellip;:4007/p/your-page.html</code>. Tap the link Ada gives you and the page opens right here in your browser.</p>
+    <p>This is the local preview server for pages Ada makes for you. Tap a link
+       below and it opens right here in your browser &mdash; no download, no file transfer.</p>
+    <a class="btn" href="p/manage.html">Upload / manage previews</a>
+    <ul class="files" id="files"></ul>
     <p class="foot">Served privately from your Umbrel. Nothing leaves your network.</p>
   </div>
+<script>
+(function () {
+  var KEY = "3b9ce85a851051cb86eaf0ef71e9c81f0a1b069a8aa89fa728de4f8697023300";
+  fetch("/api/files", { headers: { "X-Ada-Previews-Key": KEY } })
+    .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
+    .then(function (data) {
+      var files = (data.files || []).filter(function (f) { return !f.manager; });
+      var ul = document.getElementById("files");
+      files.forEach(function (f) {
+        var li = document.createElement("li");
+        var a = document.createElement("a");
+        a.href = f.url;
+        a.textContent = f.name;
+        li.appendChild(a);
+        ul.appendChild(li);
+      });
+    })
+    .catch(function () { /* API not live yet (pre-update): keep the page quiet */ });
+})();
+</script>
 </body>
 </html>

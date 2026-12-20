@@ -1,9 +1,15 @@
-# Ada Previews — serves locally generated HTML artifacts in a browser tab.
+# Ada Previews — serve locally generated HTML artifacts in a browser tab.
 #
 # /p/<file>.html is proxied to the Hermes dashboard's ada-preview asset route
 # (murmur_hermes_1:9119), which serves the file inline as text/html. The Hermes
 # container is private (only the murmur app reaches it), so this small proxy is
 # what makes an artifact tappable from a phone browser behind the Umbrel login.
+#
+# /api/ is proxied to the ada-preview management server (murmur_hermes_1:9120),
+# a small HTTP service inside the murmur container that lists, uploads, renames
+# and deletes previews. It is only reachable from inside the umbrel docker
+# network; this proxy injects the shared key header it expects. Nothing here is
+# published on the host — the Umbrel login on :4007 remains the only gate.
 #
 # This file is rendered from nginx.conf.template by umbrelOS on every start and
 # update. It deliberately contains no shell variables, so envsubst leaves it
@@ -19,10 +25,22 @@ server {
         try_files /index.html =404;
     }
 
-    # Preview artifacts. The /p/ location prefix is replaced by the proxy URI, so
+    # Preview artifacts. The /p/ location prefix is stripped, so
     # /p/report.html fetches /dashboard-plugins/ada-preview/previews/report.html
-    # from the Hermes dashboard, which returns it as inline text/html.
+    # from the Hermes dashboard, returned as inline text/html.
     location /p/ {
         proxy_pass http://murmur_hermes_1:9119/dashboard-plugins/ada-preview/previews/;
+    }
+
+    # Management API (list / upload / rename / delete) for the manage page.
+    # client_max_body_size matches the server's 64 MB cap; buffering is off so
+    # large uploads stream straight through instead of spooling to disk.
+    location /api/ {
+        proxy_pass http://murmur_hermes_1:9120;
+        proxy_set_header X-Ada-Previews-Key 3b9ce85a851051cb86eaf0ef71e9c81f0a1b069a8aa89fa728de4f8697023300;
+        client_max_body_size 64m;
+        proxy_request_buffering off;
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
     }
 }

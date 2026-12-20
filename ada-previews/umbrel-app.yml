@@ -2,7 +2,7 @@ manifestVersion: 1
 id: ada-previews
 category: developer
 name: Ada Previews
-version: "1.0.0"
+version: "1.1.0"
 tagline: Open the HTML pages Ada makes for you in a browser tab — no download
 description: >-
   Ada Previews is a tiny local web server that turns the HTML pages Ada builds
