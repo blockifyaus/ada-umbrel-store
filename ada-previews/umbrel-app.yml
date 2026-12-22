@@ -2,7 +2,7 @@ manifestVersion: 1
 id: ada-previews
 category: developer
 name: Ada Previews
-version: "1.1.0"
+version: "1.2.0"
 tagline: Open the HTML pages Ada makes for you in a browser tab — no download
 description: >-
   Ada Previews is a tiny local web server that turns the HTML pages Ada builds
@@ -23,7 +23,7 @@ description: >-
   Ada (the Hermes agent on your Murmur app) does the work of placing each page;
   this app is just the door that opens it. Murmur/Hermes must be running, which
   it is whenever Ada is available.
-releaseNotes: "First public release: a pinned nginx that serves Ada's HTML artifacts inline at /p/<file>.html, proxied from the Hermes dashboard's preview route."
+releaseNotes: "Adds a /ws WebSocket proxy route (to the UberStrike LAN relay on the Murmur container) so UberStrike's LAN multiplayer works from the served pages. Static previews unchanged."
 developer: Ada
 website: ""
 dependencies: []

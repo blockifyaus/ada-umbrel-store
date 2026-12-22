@@ -11,6 +11,10 @@
 # network; this proxy injects the shared key header it expects. Nothing here is
 # published on the host — the Umbrel login on :4007 remains the only gate.
 #
+# /ws is proxied to the UberStrike LAN relay (murmur_hermes_1:8787), a tiny
+# zero-dependency WebSocket relay inside the murmur container. Literal header
+# values only, with no dollar-sign variables, so the file stays envsubst-safe.
+#
 # This file is rendered from nginx.conf.template by umbrelOS on every start and
 # update. It deliberately contains no shell variables, so envsubst leaves it
 # byte-for-byte identical.
@@ -42,5 +46,18 @@ server {
         proxy_request_buffering off;
         proxy_read_timeout 120s;
         proxy_send_timeout 120s;
+    }
+
+    # WebSocket relay for UberStrike LAN multiplayer (murmur_hermes_1:8787).
+    # Literal header values only, no dollar-sign variables, so envsubst leaves
+    # this file byte-for-byte identical. Long read timeout keeps idle matches up.
+    location /ws {
+        proxy_pass http://murmur_hermes_1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade "websocket";
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
     }
 }
