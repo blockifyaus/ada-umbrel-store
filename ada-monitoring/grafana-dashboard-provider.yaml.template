@@ -1,0 +1,16 @@
+# Grafana dashboard provisioning for the ada-monitoring app.
+# Rendered from grafana-dashboard-provider.yaml.template on every
+# install/start/update. Points Grafana at the rendered dashboard JSON so the
+# "Umbrel — Uptime" dashboard appears automatically. This file intentionally
+# contains no $ variables.
+apiVersion: 1
+providers:
+  - name: ada-monitoring
+    orgId: 1
+    folder: ""
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true
+    updateIntervalSeconds: 60
+    options:
+      path: /etc/grafana/dashboards

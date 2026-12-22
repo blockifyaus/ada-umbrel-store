@@ -2,7 +2,7 @@ manifestVersion: 1
 id: ada-monitoring
 category: developer
 name: Monitoring
-version: "1.0.0"
+version: "1.1.0"
 tagline: Grafana + Prometheus dashboards for this Umbrel and your other machines
 description: >-
   Monitoring bundles Grafana and Prometheus so you can watch this Umbrel and
@@ -26,10 +26,11 @@ description: >-
   - Everything stays on your Umbrel: pinned multi-arch images, analytics off,
   and all state in the app's data folder
 releaseNotes: >-
-  First release: Grafana 13.4.0, Prometheus 3.17.0 and node_exporter 1.13.1.
-  Grafana opens behind your Umbrel login. The admin username is "admin" and
-  the password is generated per install — umbrelOS shows it in the app's
-  settings page (same as Obsidian Sync).
+  1.1.0: adds the provisioned "Umbrel — Uptime" dashboard — uptime, scrape
+  status (UP/DOWN), and a 24h uptime trend; it appears in Grafana automatically
+  after the update. 1.0.0: first release — Grafana 13.4.0, Prometheus 3.17.0
+  and node_exporter 1.13.1; admin login "admin", password shown in the app's
+  Umbrel settings.
 developer: Ada
 website: ""
 dependencies: []

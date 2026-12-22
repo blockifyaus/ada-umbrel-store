@@ -34,6 +34,10 @@ services:
       # log in. Rendered from grafana-datasource.yaml.template on every
       # install/start/update (top-level templates are in the update whitelist).
       - ${APP_DATA_DIR}/grafana-datasource.yaml:/etc/grafana/provisioning/datasources/prometheus.yaml:ro
+      # "Umbrel — Uptime" dashboard + the provisioning config that loads it,
+      # both rendered from top-level templates on every install/start/update.
+      - ${APP_DATA_DIR}/umbrel-uptime-dashboard.json:/etc/grafana/dashboards/umbrel-uptime.json:ro
+      - ${APP_DATA_DIR}/grafana-dashboard-provider.yaml:/etc/grafana/provisioning/dashboards/ada-monitoring.yaml:ro
     depends_on:
       - prometheus
 
