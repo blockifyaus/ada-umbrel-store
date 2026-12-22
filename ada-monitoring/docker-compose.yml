@@ -1,0 +1,78 @@
+services:
+
+  # umbrelOS reads this to route the app port (manifest `port: 4008`) to Grafana.
+  app_proxy:
+    environment:
+      # Format: <app-id>_<service-name>_1 — umbrelOS injects container names.
+      APP_HOST: ada-monitoring_grafana_1
+      # Grafana listens on 3000 inside the container.
+      APP_PORT: 3000
+
+  grafana:
+    # Multi-arch (amd64 + arm64) OCI image index digest, pinned.
+    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
+    restart: on-failure
+    # Run as umbrelOS's app-data uid (1000:1000) so the bind-mounted data dir
+    # (owned 1000:1000 by umbrelOS) stays writable. Grafana only writes its
+    # sqlite DB and plugin folder under /var/lib/grafana; no root needed.
+    user: "1000:1000"
+    environment:
+      # APP_PASSWORD is umbrelOS's stable per-install derived secret; the
+      # manifest sets deterministicPassword so the value is shown in the
+      # app's Umbrel settings. Never hardcode it here.
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${APP_PASSWORD}
+      # Single-admin local setup: no open sign-up, no phone-home analytics.
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      # Grafana state (DB, plugins) — survives restarts and updates.
+      - ${APP_DATA_DIR}/data/grafana:/var/lib/grafana
+      # Prometheus datasource, provisioned so Grafana works the moment you
+      # log in. Rendered from grafana-datasource.yaml.template on every
+      # install/start/update (top-level templates are in the update whitelist).
+      - ${APP_DATA_DIR}/grafana-datasource.yaml:/etc/grafana/provisioning/datasources/prometheus.yaml:ro
+    depends_on:
+      - prometheus
+
+  prometheus:
+    # Multi-arch OCI image index digest, pinned.
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    restart: on-failure
+    # Run as umbrelOS's app-data uid so the bind-mounted TSDB dir stays writable.
+    user: "1000:1000"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      # Metrics database — survives restarts and updates.
+      - ${APP_DATA_DIR}/data/prometheus:/prometheus
+      # Scrape config, rendered from prometheus.yml.template on every
+      # install/start/update. Edit the template in the store repo (or ask Ada)
+      # and update the app to add scrape targets — don't edit this file in
+      # place, it is regenerated from the package.
+      - ${APP_DATA_DIR}/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - node-exporter
+
+  node-exporter:
+    # Multi-arch OCI image index digest, pinned.
+    image: prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
+    restart: on-failure
+    # Host metrics: read-only mounts of the host's /proc, /sys and root
+    # filesystem are the standard node_exporter pattern (upstream docs) and
+    # are what makes CPU/memory/disk numbers reflect the Umbrel itself rather
+    # than this container. Nothing is written to the host.
+    # No app_proxy and no published port: Prometheus reaches it over the
+    # app's Docker network as node-exporter:9100.
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/rootfs
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro

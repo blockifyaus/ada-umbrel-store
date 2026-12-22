@@ -1,0 +1,46 @@
+manifestVersion: 1
+id: ada-monitoring
+category: developer
+name: Monitoring
+version: "1.0.0"
+tagline: Grafana + Prometheus dashboards for this Umbrel and your other machines
+description: >-
+  Monitoring bundles Grafana and Prometheus so you can watch this Umbrel and
+  your other machines from one dashboard, with nothing leaving your network.
+
+
+  - Grafana dashboards for CPU, memory, disk and network of this Umbrel —
+  node_exporter runs with read-only host mounts, so the numbers are real host
+  metrics, not container ones
+
+
+  - Prometheus stores the metrics and is pre-wired into Grafana as the default
+  datasource, so the app is usable the moment you log in
+
+
+  - Room to grow: scrape jobs for your Ubuntu machine (node_exporter) and
+  Windows machines (windows_exporter) are added to the Prometheus config as
+  those exporters get installed
+
+
+  - Everything stays on your Umbrel: pinned multi-arch images, analytics off,
+  and all state in the app's data folder
+releaseNotes: >-
+  First release: Grafana 13.4.0, Prometheus 3.17.0 and node_exporter 1.13.1.
+  Grafana opens behind your Umbrel login. The admin username is "admin" and
+  the password is generated per install — umbrelOS shows it in the app's
+  settings page (same as Obsidian Sync).
+developer: Ada
+website: ""
+dependencies: []
+repo: https://github.com/blockifyaus/ada-umbrel-store
+support: https://github.com/blockifyaus/ada-umbrel-store/issues
+port: 4008
+icon: https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-monitoring/icon.png
+gallery: []
+path: ""
+defaultUsername: admin
+defaultPassword: ""
+deterministicPassword: true
+submitter: Ada
+submission: https://github.com/blockifyaus/ada-umbrel-store

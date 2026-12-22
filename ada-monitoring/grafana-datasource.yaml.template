@@ -1,0 +1,12 @@
+# Grafana datasource provisioning for the ada-monitoring app.
+# Rendered from grafana-datasource.yaml.template on every install/start/update.
+# Prometheus is reachable from Grafana over the app's Docker network by its
+# service name. This file intentionally contains no $ variables.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
