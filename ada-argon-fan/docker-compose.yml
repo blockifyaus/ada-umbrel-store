@@ -1,0 +1,36 @@
+services:
+
+  # umbrelOS reads this to front the app with its proxy + login (manifest port 4009).
+  app_proxy:
+    environment:
+      # Format: <app-id>_<docker-service-name>_1 — umbrelOS injects container names.
+      APP_HOST: ada-argon-fan_app_1
+      # The app listens on 8080 inside the container.
+      APP_PORT: 8080
+
+  app:
+    # Multi-arch (arm64 + amd64) OCI image index digest, pinned. The app is
+    # pure Python standard library, so no pip installs or build steps are needed.
+    image: python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+    restart: on-failure
+    init: true
+    # Runs as root (the image default) on purpose: opening /dev/i2c-1 needs
+    # access the umbrel app-data uid (1000) does not have. The app writes only
+    # to its own data dir and to the fan MCU — it exposes no shell or file API.
+    command: ["python3", "/app/argon_fan.py"]
+    environment:
+      - PORT=8080
+      # Set ARGON_SIMULATE=1 here to run the GUI without hardware (demo mode).
+    volumes:
+      # Fan controller code, rendered from the top-level argon_fan.py.template
+      # on every install/start/update (templates survive the update whitelist).
+      - ${APP_DATA_DIR}/argon_fan.py:/app/argon_fan.py:ro
+      # Saved fan settings (curve, mode) — survives restarts and updates.
+      - ${APP_DATA_DIR}/data:/data
+      # Argon ONE V2 fan MCU on the GPIO-header I2C bus. umbrelOS enables
+      # dtparam=i2c_arm=on by default on Raspberry Pi, so this device exists
+      # on a stock umbrelOS node; if I2C was never enabled the container will
+      # not start until it is (the app's description documents the fix).
+      - /dev/i2c-1:/dev/i2c-1
+      # Host CPU temperature for the auto fan curve (read-only).
+      - /sys/class/thermal:/sys/class/thermal:ro

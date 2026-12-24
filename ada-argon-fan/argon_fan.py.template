@@ -1,0 +1,860 @@
+#!/usr/bin/env python3
+"""
+Ada Argon Fan - temperature-controlled fan for the Argon ONE V2 case
+(Raspberry Pi 4), packaged as an umbrelOS app.
+
+How the case works
+------------------
+The Argon ONE V2 fan is not driven by a plain GPIO pin. The case's power
+board contains a small MCU reachable over the GPIO-header I2C bus at
+address 0x1A. Writing one byte (0-100) sets the fan duty cycle in percent;
+0 switches the fan off. Newer case firmware also exposes the duty as I2C
+register 0x80 (the official Argon daemon detects which one you have).
+
+Control logic
+-------------
+This mirrors the official Argon argononed.py daemon:
+
+  * default curve: 55C -> 30%, 60C -> 55%, 65C -> 100% (below 55C: off)
+  * speeds under 25% are raised to 25% (the fan needs a minimum spin)
+  * the fan is spun up to 100% before a new speed is applied
+  * reductions are delayed 30 s to avoid flutter (can be disabled)
+
+Implementation notes
+--------------------
+Pure Python standard library only: the web GUI is http.server, I2C is
+talked through fcntl/ctypes ioctls (no smbus, no RPi.GPIO, no pip deps).
+Everything stays on your Umbrel: no network calls, no telemetry.
+Set ARGON_SIMULATE=1 to run without hardware (demo mode).
+"""
+
+import ctypes
+import fcntl
+import json
+import os
+import signal
+import sys
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# ---------------------------------------------------------------- constants
+
+I2C_SLAVE = 0x0703
+I2C_SMBUS = 0x0720
+I2C_SMBUS_READ = 1
+I2C_SMBUS_WRITE = 0
+I2C_SMBUS_BYTE_DATA = 2
+MCU_ADDR = 0x1A          # Argon ONE MCU I2C address
+REG_DUTY = 0x80          # duty-cycle register on newer case firmware
+
+DEFAULT_CURVE = [[55, 30], [60, 55], [65, 100]]
+PRESETS = {
+    "official": [[55, 30], [60, 55], [65, 100]],
+    "silent": [[60, 25], [68, 50], [75, 100]],
+    "cool": [[50, 30], [55, 55], [60, 80], [65, 100]],
+}
+
+CONFIG_PATH = os.environ.get("ARGON_CONFIG", "/data/config.json")
+PORT = int(os.environ.get("PORT", "8080"))
+SIMULATE = os.environ.get("ARGON_SIMULATE", "0") == "1"
+
+POLL_SECONDS = 5         # how often the daemon checks temperature
+DAMP_SECONDS = 30        # official flutter damping before speed reductions
+THERMAL_PATHS = (
+    "/sys/class/thermal/thermal_zone0/temp",
+    "/host/sys/class/thermal/thermal_zone0/temp",
+)
+
+START_TIME = time.time()
+
+# ---------------------------------------------------------------- config
+
+CONFIG_LOCK = threading.Lock()
+
+
+def default_config():
+    return {
+        "mode": "auto",            # "auto" (curve) or "manual" (fixed duty)
+        "manual_duty": 50,         # 0-100, used in manual mode
+        "curve": [list(p) for p in DEFAULT_CURVE],
+        "damping": True,           # delay fan reductions by 30 s
+        "device": "/dev/i2c-1",    # I2C device the Argon MCU lives on
+    }
+
+
+def load_config():
+    cfg = default_config()
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            for key in cfg:
+                if key in saved:
+                    cfg[key] = saved[key]
+    except Exception:
+        pass
+    return sanitize_config(cfg)
+
+
+def sanitize_config(cfg):
+    """Clamp/validate a config dict; never raises."""
+    out = default_config()
+    if cfg.get("mode") in ("auto", "manual"):
+        out["mode"] = cfg["mode"]
+    try:
+        duty = int(round(float(cfg.get("manual_duty", 50))))
+        out["manual_duty"] = max(0, min(100, duty))
+    except Exception:
+        pass
+    curve = cfg.get("curve")
+    if isinstance(curve, list) and curve:
+        rows = []
+        for row in curve[:8]:
+            if not isinstance(row, (list, tuple)) or len(row) != 2:
+                continue
+            try:
+                temp = float(row[0])
+                pct = int(round(float(row[1])))
+            except Exception:
+                continue
+            if temp < 20 or temp > 100 or pct < 0 or pct > 100:
+                continue
+            rows.append([temp, pct])
+        if rows:
+            rows.sort(key=lambda r: r[0], reverse=True)
+            out["curve"] = rows
+    if isinstance(cfg.get("damping"), bool):
+        out["damping"] = cfg["damping"]
+    device = cfg.get("device")
+    if isinstance(device, str) and device.startswith("/dev/") and len(device) <= 32:
+        if all(c.isalnum() or c in "-_." for c in device[5:]):
+            out["device"] = device
+    return out
+
+
+def save_config(cfg):
+    cfg = sanitize_config(cfg)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+    return cfg
+
+
+# ---------------------------------------------------------------- temperature
+
+
+def read_temp():
+    """CPU temperature in Celsius from sysfs, or None."""
+    for path in THERMAL_PATHS:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return round(int(f.read().strip()) / 1000.0, 1)
+        except Exception:
+            continue
+    return None
+
+
+def curve_speed(temp, curve):
+    """Official get_fanspeed(): first threshold the temperature reaches.
+
+    Curve rows are [temp, pct] sorted descending. Speeds below 25% are
+    raised to 25% (the Argon fan needs a minimum spin to start reliably);
+    speeds below 1% mean off.
+    """
+    if temp is None:
+        return 0
+    for row in curve:
+        threshold, pct = float(row[0]), int(row[1])
+        if temp >= threshold:
+            if pct < 1:
+                return 0
+            if pct < 25:
+                return 25
+            return pct
+    return 0
+
+
+# ---------------------------------------------------------------- I2C / fan
+
+
+class _SmbusArg(ctypes.Structure):
+    """struct i2c_smbus_ioctl_data from linux/i2c.h"""
+
+    _fields_ = [
+        ("read_write", ctypes.c_int8),
+        ("command", ctypes.c_uint8),
+        ("size", ctypes.c_uint32),
+        ("data", ctypes.c_void_p),
+    ]
+
+
+class FanError(Exception):
+    pass
+
+
+class FanController:
+    """Talks to the Argon ONE V2 fan MCU over I2C (pure stdlib)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fd = None
+        self.device = None
+        self.register_mode = None   # None unknown, True reg 0x80, False legacy
+        self.error = None
+        self.applied = 0
+
+    # -- low level ---------------------------------------------------------
+
+    def _open(self, device):
+        if self.fd is not None and self.device == device:
+            return
+        self._close()
+        fd = os.open(device, os.O_RDWR)
+        try:
+            fcntl.ioctl(fd, I2C_SLAVE, MCU_ADDR)
+        except OSError:
+            os.close(fd)
+            raise
+        self.fd = fd
+        self.device = device
+        self.register_mode = None
+
+    def _close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except Exception:
+                pass
+        self.fd = None
+        self.device = None
+        self.register_mode = None
+
+    def _smbus_write_byte(self, reg, value):
+        buf = ctypes.c_ubyte(value & 0xFF)
+        arg = _SmbusArg(
+            I2C_SMBUS_WRITE, reg, I2C_SMBUS_BYTE_DATA,
+            ctypes.cast(ctypes.byref(buf), ctypes.c_void_p),
+        )
+        fcntl.ioctl(self.fd, I2C_SMBUS, ctypes.addressof(arg))
+
+    def _smbus_read_byte(self, reg):
+        buf = ctypes.c_ubyte(0)
+        arg = _SmbusArg(
+            I2C_SMBUS_READ, reg, I2C_SMBUS_BYTE_DATA,
+            ctypes.cast(ctypes.byref(buf), ctypes.c_void_p),
+        )
+        fcntl.ioctl(self.fd, I2C_SMBUS, ctypes.addressof(arg))
+        return buf.value
+
+    def _write_raw(self, value):
+        os.write(self.fd, bytes([value & 0xFF]))
+
+    # -- firmware detection (mirrors argonregister_checksupport) ------------
+
+    def _probe(self):
+        """Detect register-style firmware by writing/read-back on reg 0x80."""
+        try:
+            old = self._smbus_read_byte(REG_DUTY)
+        except OSError:
+            self.register_mode = False
+            return
+        try:
+            new = old + 1 if old < 99 else 98
+            self._smbus_write_byte(REG_DUTY, new)
+            time.sleep(0.05)
+            back = self._smbus_read_byte(REG_DUTY)
+            self._smbus_write_byte(REG_DUTY, old)  # restore
+            self.register_mode = (back == new)
+        except OSError:
+            self.register_mode = False
+
+    # -- public ------------------------------------------------------------
+
+    def set_speed(self, duty, device):
+        """Apply a fan duty 0-100. Raises FanError on I/O failure."""
+        duty = max(0, min(100, int(duty)))
+        with self.lock:
+            if SIMULATE:
+                self.applied = duty
+                self.error = None
+                self.register_mode = True
+                return
+            try:
+                self._open(device)
+                if self.register_mode is None:
+                    self._probe()
+                if self.register_mode:
+                    if duty > 0:
+                        self._smbus_write_byte(REG_DUTY, 100)  # spin up
+                        time.sleep(0.05)
+                        self._smbus_write_byte(REG_DUTY, duty)
+                    else:
+                        self._smbus_write_byte(REG_DUTY, 0)
+                else:
+                    if duty > 0:
+                        self._write_raw(100)   # spin up
+                        time.sleep(0.05)
+                        self._write_raw(duty)
+                    else:
+                        self._write_raw(0)
+                self.applied = duty
+                self.error = None
+            except OSError as exc:
+                self.error = "I2C error on " + device + ": " + str(exc)
+                self._close()
+                raise FanError(self.error) from exc
+
+    def status(self):
+        with self.lock:
+            return {
+                "device": self.device or (default_config()["device"]),
+                "ok": self.fd is not None or SIMULATE,
+                "firmware": ("register" if self.register_mode
+                             else "legacy" if self.register_mode is False
+                             else None),
+                "error": self.error,
+                "applied": self.applied,
+                "simulate": SIMULATE,
+            }
+
+
+FAN = FanController()
+FAN_LOCK = threading.Lock()
+
+# ---------------------------------------------------------------- daemon
+
+
+def daemon_loop(running):
+    """Temperature -> fan duty loop, following the official daemon's habits."""
+    prev = None            # last applied duty (None = nothing applied yet)
+    while running():
+        cfg = load_config()
+        temp = read_temp()
+        if cfg["mode"] == "manual":
+            target = cfg["manual_duty"]
+        else:
+            target = curve_speed(temp, cfg["curve"])
+            if temp is None and prev is None:
+                time.sleep(POLL_SECONDS)
+                continue
+
+        HISTORY.append((time.time(), temp, target))
+
+        if prev is not None and target == prev:
+            time.sleep(POLL_SECONDS)
+            continue
+        if cfg["damping"] and prev is not None and target < prev:
+            # official flutter damping: wait before reducing speed
+            time.sleep(DAMP_SECONDS)
+            continue
+        try:
+            FAN.set_speed(target, cfg["device"])
+            prev = target
+        except FanError:
+            time.sleep(60)  # official backoff on I/O errors
+            continue
+        time.sleep(POLL_SECONDS)
+
+
+HISTORY = deque(maxlen=288)   # ~24 minutes at 5 s poll
+
+# ---------------------------------------------------------------- HTTP GUI
+
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Argon Fan</title>
+<style>
+  :root {
+    --bg: #14161c; --card: #1d2129; --card2: #232834; --text: #e8eaed;
+    --muted: #9aa1ad; --accent: #3fa876; --accent-dim: #2e7d5b;
+    --danger: #e05c5c; --border: #2c313d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 20px 16px 48px; }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+  header .logo {
+    width: 40px; height: 40px; border-radius: 10px; background: var(--accent-dim);
+    display: flex; align-items: center; justify-content: center; font-size: 22px;
+  }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px;
+  }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--muted); margin: 0 0 12px; }
+  .big { font-size: 44px; font-weight: 700; line-height: 1; }
+  .big small { font-size: 18px; color: var(--muted); font-weight: 500; }
+  .pill {
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; background: var(--card2); color: var(--muted);
+    border: 1px solid var(--border); margin-right: 6px;
+  }
+  .pill.ok { color: #7fd8ab; border-color: #2e5d47; }
+  .pill.bad { color: #f0a0a0; border-color: #5d2e2e; }
+  .bar { background: var(--card2); border-radius: 8px; height: 14px; overflow: hidden; margin-top: 10px; }
+  .bar > div { height: 100%; background: var(--accent); width: 0%; transition: width .4s; }
+  canvas { width: 100%; height: 90px; display: block; margin-top: 8px; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .seg button {
+    background: transparent; color: var(--muted); border: 0; padding: 8px 16px;
+    font-size: 14px; cursor: pointer;
+  }
+  .seg button.on { background: var(--accent-dim); color: #fff; }
+  input[type=number], input[type=text] {
+    background: var(--card2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 7px 9px; font-size: 14px; width: 84px;
+  }
+  input[type=text] { width: 160px; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  button.btn {
+    background: var(--accent-dim); color: #fff; border: 0; border-radius: 10px;
+    padding: 9px 18px; font-size: 14px; cursor: pointer;
+  }
+  button.btn.ghost { background: var(--card2); border: 1px solid var(--border); color: var(--text); }
+  button.chip {
+    background: var(--card2); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer;
+  }
+  label.chk { display: flex; gap: 8px; align-items: center; font-size: 14px; color: var(--muted); }
+  .curve-row { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .toast {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    background: var(--accent-dim); color: #fff; padding: 10px 18px; border-radius: 10px;
+    font-size: 14px; opacity: 0; pointer-events: none; transition: opacity .3s;
+  }
+  .toast.show { opacity: 1; }
+  .help { border-color: #5d4a2e; background: #26221a; }
+  .help h2 { color: #e0b568; }
+  .help code {
+    background: #1a1712; padding: 2px 6px; border-radius: 6px; font-size: 12px;
+    display: inline-block; margin: 2px 0;
+  }
+  .help ol { margin: 8px 0 0; padding-left: 20px; }
+  .help li { margin: 6px 0; font-size: 13px; }
+  footer { margin-top: 22px; color: var(--muted); font-size: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">&#10052;</div>
+    <div>
+      <h1>Argon Fan</h1>
+      <div class="sub">Argon ONE V2 case fan control &mdash; Raspberry Pi 4</div>
+    </div>
+  </header>
+
+  <div id="help" class="card help" style="display:none; margin-bottom:14px;">
+    <h2>Fan not detected &mdash; setup needed</h2>
+    <div id="helpErr" class="muted"></div>
+    <ol>
+      <li>umbrelOS enables the I2C bus by default on Raspberry Pi
+        (<code>dtparam=i2c_arm=on</code>). If this node was set up before that,
+        enable it once on the umbrelOS host:</li>
+      <li>Open a terminal on the host (Settings &rarr; Advanced Settings &rarr;
+        Terminal, or SSH in) and run:
+        <code>sudo mount -o remount,rw /boot</code><br>
+        <code>echo "dtparam=i2c_arm=on" | sudo tee -a /boot/config.txt</code><br>
+        <code>echo i2c-dev | sudo tee /etc/modules-load.d/i2c-dev.conf</code><br>
+        <code>sudo modprobe i2c-dev</code></li>
+      <li>Reboot the Pi, then restart this app from the umbrelOS home screen.</li>
+      <li>Verify with <code>ls /dev/i2c-1</code> &mdash; it should exist.</li>
+    </ol>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>CPU temperature</h2>
+      <div class="big"><span id="temp">--</span> <small>&deg;C</small></div>
+      <canvas id="spark" width="760" height="90"></canvas>
+      <div class="muted">green: temperature &middot; grey: fan duty (last ~24 min)</div>
+    </div>
+    <div class="card">
+      <h2>Fan</h2>
+      <div class="big"><span id="duty">--</span><small>%</small></div>
+      <div class="bar"><div id="dutyr"></div></div>
+      <div class="row" style="margin-top:12px;">
+        <span id="pMode" class="pill">auto</span>
+        <span id="pI2c" class="pill">i2c: ...</span>
+        <span id="pSim" class="pill" style="display:none;">demo mode</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px;">
+    <h2>Control</h2>
+    <div class="row">
+      <div class="seg">
+        <button id="mAuto" class="on">Auto (curve)</button>
+        <button id="mManual">Manual</button>
+      </div>
+    </div>
+
+    <div id="manualBox" style="display:none;">
+      <div class="row">
+        <input type="range" id="slider" min="0" max="100" value="50">
+        <input type="number" id="dutyNum" min="0" max="100" value="50">
+        <span class="muted">% duty</span>
+      </div>
+      <div class="row">
+        <button class="btn" id="applyManual">Apply</button>
+        <button class="btn ghost" id="testFan">Test fan now</button>
+        <span class="muted">Test applies immediately without saving</span>
+      </div>
+      <div class="muted">Note: the fan needs at least ~10% to start spinning;
+        auto mode raises anything below 25% to 25%.</div>
+    </div>
+
+    <div id="autoBox">
+      <div class="row">
+        <span class="muted">Curve &mdash; fan reaches this speed at this temperature:</span>
+      </div>
+      <div id="curveRows"></div>
+      <div class="row">
+        <button class="chip" id="addRow">+ add step</button>
+        <button class="chip preset" data-p="official">Official default</button>
+        <button class="chip preset" data-p="silent">Silent</button>
+        <button class="chip preset" data-p="cool">Cool</button>
+        <label class="chk"><input type="checkbox" id="damping" checked>
+          damping (delay fan slowdowns 30 s)</label>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:14px;">
+      <button class="btn" id="save">Save settings</button>
+      <span class="muted">I2C device:
+        <input type="text" id="device" value="/dev/i2c-1"></span>
+    </div>
+  </div>
+
+  <footer>ada-argon-fan &middot; by Ada &middot; everything stays on your Umbrel</footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+var PRESETS = {
+  official: [[55, 30], [60, 55], [65, 100]],
+  silent: [[60, 25], [68, 50], [75, 100]],
+  cool: [[50, 30], [55, 55], [60, 80], [65, 100]]
+};
+var state = { mode: "auto", manual_duty: 50, curve: PRESETS.official.slice(),
+              damping: true, device: "/dev/i2c-1" };
+var dirty = false;
+
+function el(id) { return document.getElementById(id); }
+
+function toast(msg) {
+  var t = el("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  setTimeout(function () { t.classList.remove("show"); }, 2200);
+}
+
+function renderCurve() {
+  var box = el("curveRows");
+  box.innerHTML = "";
+  state.curve.forEach(function (row, i) {
+    var div = document.createElement("div");
+    div.className = "curve-row";
+    var t = document.createElement("input");
+    t.type = "number"; t.min = "20"; t.max = "100"; t.step = "0.5";
+    t.value = row[0];
+    var p = document.createElement("input");
+    p.type = "number"; p.min = "0"; p.max = "100";
+    p.value = row[1];
+    var rm = document.createElement("button");
+    rm.className = "chip"; rm.textContent = "remove";
+    t.addEventListener("input", function () {
+      state.curve[i][0] = parseFloat(t.value) || 0; dirty = true;
+    });
+    p.addEventListener("input", function () {
+      state.curve[i][1] = parseInt(p.value, 10) || 0; dirty = true;
+    });
+    rm.addEventListener("click", function () {
+      state.curve.splice(i, 1); dirty = true; renderCurve();
+    });
+    div.appendChild(t);
+    var lab = document.createElement("span");
+    lab.className = "muted"; lab.textContent = "°C →";
+    div.appendChild(lab);
+    div.appendChild(p);
+    var lab2 = document.createElement("span");
+    lab2.className = "muted"; lab2.textContent = "%";
+    div.appendChild(lab2);
+    div.appendChild(rm);
+    box.appendChild(div);
+  });
+}
+
+function setMode(mode, markDirty) {
+  state.mode = mode;
+  if (markDirty) dirty = true;
+  el("mAuto").className = mode === "auto" ? "on" : "";
+  el("mManual").className = mode === "manual" ? "on" : "";
+  el("autoBox").style.display = mode === "auto" ? "" : "none";
+  el("manualBox").style.display = mode === "manual" ? "" : "none";
+}
+
+function drawSpark(points) {
+  var c = el("spark"), ctx = c.getContext("2d");
+  var w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!points || points.length < 2) return;
+  function line(get, lo, hi, color) {
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    points.forEach(function (pt, i) {
+      var v = get(pt);
+      if (v === null || v === undefined) return;
+      var x = w * i / (points.length - 1);
+      var y = h - 4 - (h - 8) * Math.max(0, Math.min(1, (v - lo) / (hi - lo)));
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+  line(function (p) { return p[2]; }, 0, 100, "#6b7280");
+  line(function (p) { return p[1]; }, 30, 85, "#3fa876");
+}
+
+function renderStatus(s) {
+  el("temp").textContent = s.temp === null ? "--" : s.temp.toFixed(1);
+  el("duty").textContent = s.applied;
+  el("dutyr").style.width = s.applied + "%";
+  el("pMode").textContent = s.mode;
+  var p = el("pI2c");
+  if (s.simulate) {
+    p.textContent = "i2c: demo"; p.className = "pill";
+    el("pSim").style.display = "";
+  } else if (s.i2c_ok && !s.error) {
+    p.textContent = "i2c: " + (s.firmware || "ok"); p.className = "pill ok";
+    el("pSim").style.display = "none";
+  } else {
+    p.textContent = "i2c: error"; p.className = "pill bad";
+    el("pSim").style.display = "none";
+  }
+  var help = el("help");
+  if (s.error && !s.simulate) {
+    help.style.display = "";
+    el("helpErr").textContent = s.error;
+  } else {
+    help.style.display = "none";
+  }
+  drawSpark(s.history);
+}
+
+async function poll() {
+  try {
+    var r = await fetch("/api/status");
+    var s = await r.json();
+    renderStatus(s);
+    if (!dirty) {
+      state.mode = s.mode;
+      state.manual_duty = s.manual_duty;
+      state.curve = s.curve;
+      state.damping = s.damping;
+      state.device = s.device;
+      el("damping").checked = s.damping;
+      el("device").value = s.device;
+      el("slider").value = s.manual_duty;
+      el("dutyNum").value = s.manual_duty;
+      renderCurve();
+      setMode(s.mode);  // no dirty mark: this is a server sync, not an edit
+      dirty = false;
+    }
+  } catch (e) { /* server restarting */ }
+}
+
+el("mAuto").addEventListener("click", function () { setMode("auto", true); });
+el("mManual").addEventListener("click", function () { setMode("manual", true); });
+el("slider").addEventListener("input", function () {
+  el("dutyNum").value = el("slider").value;
+  state.manual_duty = parseInt(el("slider").value, 10); dirty = true;
+});
+el("dutyNum").addEventListener("input", function () {
+  el("slider").value = el("dutyNum").value;
+  state.manual_duty = parseInt(el("dutyNum").value, 10) || 0; dirty = true;
+});
+el("addRow").addEventListener("click", function () {
+  state.curve.push([70, 100]); dirty = true; renderCurve();
+});
+Array.prototype.forEach.call(document.querySelectorAll(".preset"), function (b) {
+  b.addEventListener("click", function () {
+    state.curve = PRESETS[b.getAttribute("data-p")].map(function (r) { return r.slice(); });
+    dirty = true; renderCurve();
+  });
+});
+el("applyManual").addEventListener("click", async function () {
+  await saveConfig();
+  toast("Manual mode saved");
+});
+el("testFan").addEventListener("click", async function () {
+  var r = await fetch("/api/fan", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ duty: parseInt(el("dutyNum").value, 10) || 0 })
+  });
+  var s = await r.json();
+  toast(s.ok ? "Fan set to " + s.duty + "%" : ("Failed: " + (s.error || "error")));
+});
+el("save").addEventListener("click", saveConfig);
+
+async function saveConfig() {
+  state.damping = el("damping").checked;
+  state.device = el("device").value.trim();
+  var body = JSON.stringify(state);
+  var r = await fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body
+  });
+  var s = await r.json();
+  if (s.ok) { dirty = false; toast("Settings saved"); poll(); }
+  else { toast("Invalid settings: " + (s.error || "")); }
+}
+
+poll();
+setInterval(poll, 3000);
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AdaArgonFan/1.0"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/status":
+            cfg = load_config()
+            with FAN_LOCK:
+                fan_status = FAN.status()
+            self._send(200, {
+                "temp": read_temp(),
+                "mode": cfg["mode"],
+                "manual_duty": cfg["manual_duty"],
+                "curve": cfg["curve"],
+                "damping": cfg["damping"],
+                "device": cfg["device"],
+                "applied": fan_status["applied"],
+                "i2c_ok": fan_status["ok"],
+                "firmware": fan_status["firmware"],
+                "error": fan_status["error"],
+                "simulate": SIMULATE,
+                "history": [[round(t - START_TIME, 1), temp, duty]
+                            for (t, temp, duty) in list(HISTORY)],
+            })
+        elif path == "/health":
+            self._send(200, {"ok": True})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            self._send(400, {"ok": False, "error": "invalid JSON"})
+            return
+
+        if path == "/api/config":
+            if not isinstance(payload, dict):
+                self._send(400, {"ok": False, "error": "expected an object"})
+                return
+            try:
+                cfg = save_config(payload)
+            except Exception as exc:
+                self._send(500, {"ok": False, "error": str(exc)})
+                return
+            self._send(200, {"ok": True, "config": cfg})
+        elif path == "/api/fan":
+            try:
+                duty = int(round(float(payload.get("duty", 0))))
+            except Exception:
+                self._send(400, {"ok": False, "error": "duty must be a number"})
+                return
+            try:
+                with FAN_LOCK:
+                    FAN.set_speed(duty, load_config()["device"])
+                self._send(200, {"ok": True, "duty": max(0, min(100, duty))})
+            except FanError as exc:
+                self._send(200, {"ok": False, "error": str(exc)})
+        else:
+            self._send(404, {"error": "not found"})
+
+
+# ---------------------------------------------------------------- main
+
+
+def main():
+    running = lambda: True  # noqa: E731 - replaced below
+
+    stop = threading.Event()
+
+    def is_running():
+        return not stop.is_set()
+
+    # make sure the config file exists with sane defaults
+    try:
+        if not os.path.exists(CONFIG_PATH):
+            save_config(default_config())
+    except Exception:
+        pass
+
+    worker = threading.Thread(target=daemon_loop, args=(is_running,), daemon=True)
+    worker.start()
+
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+
+    def _shutdown(signum, frame):
+        stop.set()
+        threading.Thread(target=server.shutdown).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    mode = "SIMULATION (no hardware)" if SIMULATE else "live"
+    print("ada-argon-fan listening on port " + str(PORT) + " [" + mode + "]", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        stop.set()
+
+
+if __name__ == "__main__":
+    main()

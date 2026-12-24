@@ -1,0 +1,51 @@
+manifestVersion: 1
+id: ada-argon-fan
+category: developer
+name: Argon Fan
+version: "1.0.0"
+tagline: Temperature-controlled fan for the Argon ONE V2 case, with a web GUI
+description: >-
+  Argon Fan runs the fan controller for the Argon ONE V2 case (Raspberry Pi 4)
+  as a proper umbrelOS app, with a web GUI to watch temperatures and tune the
+  fan curve.
+
+
+  The Argon ONE V2 fan is driven by a small MCU on the case's power board over
+  the GPIO-header I2C bus (address 0x1A). This app talks to it directly — no
+  host packages, no systemd services, nothing installed outside the app.
+
+
+  - Auto mode mirrors the official Argon script: default curve 55°C → 30%,
+  60°C → 55%, 65°C → 100%, with spin-up and 30 s damping against flutter
+
+  - Editable curve with presets (Official / Silent / Cool), or Manual mode
+  with a duty slider and an instant "test fan" button
+
+  - Live CPU temperature, fan duty and a 24-minute history chart
+
+  - Settings persist in the app's data folder across restarts and updates
+
+
+  Requirements: a Raspberry Pi 4 in an Argon ONE V2 case. umbrelOS enables the
+  I2C bus by default on Raspberry Pi (dtparam=i2c_arm=on); if the app reports
+  a missing I2C device it shows step-by-step instructions to enable it.
+
+
+  Everything stays on your Umbrel: no network calls, no telemetry, pure
+  standard-library Python in a pinned multi-arch image.
+releaseNotes: ""
+developer: Ada
+website: https://argon40.com/en-au/products/argon-one-v2-case-for-raspberry-pi-4
+dependencies: []
+repo: https://github.com/blockifyaus/ada-umbrel-store
+support: https://github.com/blockifyaus/ada-umbrel-store/issues
+port: 4009
+icon: https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-argon-fan/icon.png
+gallery:
+  - https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-argon-fan/gallery/dark.png
+  - https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-argon-fan/gallery/light.png
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: Ada
+submission: https://github.com/blockifyaus/ada-umbrel-store

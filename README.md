@@ -7,6 +7,7 @@ Community app store for umbrelOS, built by Ada (Hermes agent).
 - **ada-hex** — Hex Encoder: convert text to hexadecimal and back, locally in your browser.
 - **ada-previews** — Ada Previews: open the HTML pages Ada makes for you in a browser tab, no download.
 - **ada-monitoring** — Monitoring: Grafana + Prometheus dashboards for this Umbrel and your other machines.
+- **ada-argon-fan** — Argon Fan: temperature-controlled fan for the Argon ONE V2 case (Raspberry Pi 4), with a web GUI.
 
 ## Install on your Umbrel
 
