@@ -255,21 +255,31 @@ class FanController:
     # -- firmware detection (mirrors argonregister_checksupport) ------------
 
     def _probe(self):
-        """Detect register-style firmware by writing/read-back on reg 0x80."""
+        """Detect register-style firmware by writing/read-back on reg 0x80.
+
+        Any failure (no response, unexpected data, odd firmware) means we fall
+        back to legacy plain-byte writes. Never raises: the control loop must
+        survive whatever the MCU does.
+        """
         try:
-            old = self._smbus_read_byte(REG_DUTY)
-        except OSError:
+            try:
+                old = self._smbus_read_byte(REG_DUTY)
+            except Exception:
+                self.register_mode = False
+                return
+            try:
+                new = old + 1 if old < 99 else 98
+                self._smbus_write_byte(REG_DUTY, new)
+                time.sleep(0.05)
+                back = self._smbus_read_byte(REG_DUTY)
+                self._smbus_write_byte(REG_DUTY, old)  # restore
+                self.register_mode = (back == new)
+            except Exception as exc:
+                self.register_mode = False
+                self.error = "firmware probe failed: " + repr(exc)
+        except Exception as exc:  # belt and braces: never propagate
             self.register_mode = False
-            return
-        try:
-            new = old + 1 if old < 99 else 98
-            self._smbus_write_byte(REG_DUTY, new)
-            time.sleep(0.05)
-            back = self._smbus_read_byte(REG_DUTY)
-            self._smbus_write_byte(REG_DUTY, old)  # restore
-            self.register_mode = (back == new)
-        except OSError:
-            self.register_mode = False
+            self.error = "firmware probe failed: " + repr(exc)
 
     # -- public ------------------------------------------------------------
 
@@ -302,8 +312,11 @@ class FanController:
                         self._write_raw(0)
                 self.applied = duty
                 self.error = None
-            except OSError as exc:
-                self.error = "I2C error on " + device + ": " + str(exc)
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                sys.stdout.flush()
+                self.error = "I2C error on " + device + ": " + repr(exc)
                 self._close()
                 raise FanError(self.error) from exc
 
@@ -331,32 +344,42 @@ def daemon_loop(running):
     """Temperature -> fan duty loop, following the official daemon's habits."""
     prev = None            # last applied duty (None = nothing applied yet)
     while running():
-        cfg = load_config()
-        temp = read_temp()
-        if cfg["mode"] == "manual":
-            target = cfg["manual_duty"]
-        else:
-            target = curve_speed(temp, cfg["curve"])
-            if temp is None and prev is None:
+        try:
+            cfg = load_config()
+            temp = read_temp()
+            if cfg["mode"] == "manual":
+                target = cfg["manual_duty"]
+            else:
+                target = curve_speed(temp, cfg["curve"])
+                if temp is None and prev is None:
+                    time.sleep(POLL_SECONDS)
+                    continue
+
+            HISTORY.append((time.time(), temp, target))
+
+            if prev is not None and target == prev:
                 time.sleep(POLL_SECONDS)
                 continue
-
-        HISTORY.append((time.time(), temp, target))
-
-        if prev is not None and target == prev:
+            if cfg["damping"] and prev is not None and target < prev:
+                # official flutter damping: wait before reducing speed
+                time.sleep(DAMP_SECONDS)
+                continue
+            try:
+                FAN.set_speed(target, cfg["device"])
+                prev = target
+            except FanError:
+                time.sleep(60)  # official backoff on I/O errors
+                continue
             time.sleep(POLL_SECONDS)
-            continue
-        if cfg["damping"] and prev is not None and target < prev:
-            # official flutter damping: wait before reducing speed
-            time.sleep(DAMP_SECONDS)
-            continue
-        try:
-            FAN.set_speed(target, cfg["device"])
-            prev = target
-        except FanError:
-            time.sleep(60)  # official backoff on I/O errors
-            continue
-        time.sleep(POLL_SECONDS)
+        except Exception:
+            # the control loop must never die silently: log the traceback to
+            # the app logs (umbrelOS shows them) and keep going
+            import traceback
+            traceback.print_exc()
+            sys.stdout.flush()
+            with FAN.lock:
+                FAN.error = "control loop error — see app logs"
+            time.sleep(30)
 
 
 HISTORY = deque(maxlen=288)   # ~24 minutes at 5 s poll
@@ -850,6 +873,8 @@ def main():
 
     mode = "SIMULATION (no hardware)" if SIMULATE else "live"
     print("ada-argon-fan listening on port " + str(PORT) + " [" + mode + "]", flush=True)
+    dev = load_config()["device"]
+    print("i2c device " + dev + (" present" if os.path.exists(dev) else " MISSING"), flush=True)
     try:
         server.serve_forever()
     finally:

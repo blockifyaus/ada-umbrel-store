@@ -2,7 +2,7 @@ manifestVersion: 1
 id: ada-argon-fan
 category: developer
 name: Argon Fan
-version: "1.0.1"
+version: "1.0.2"
 tagline: Temperature-controlled fan for the Argon ONE V2 case, with a web GUI
 description: >-
   Argon Fan runs the fan controller for the Argon ONE V2 case (Raspberry Pi 4)
@@ -33,7 +33,7 @@ description: >-
 
   Everything stays on your Umbrel: no network calls, no telemetry, pure
   standard-library Python in a pinned multi-arch image.
-releaseNotes: "Fix: map /dev/i2c-1 via Docker devices instead of a volume bind — bind mounts lack the device-cgroup permission (Errno 1 on the fan MCU)."
+releaseNotes: "Hardened control loop: the firmware probe and fan-control thread can no longer die silently — failures are logged to the app logs and surfaced in the GUI. (1.0.1: /dev/i2c-1 via Docker devices instead of a volume bind.)"
 developer: Ada
 website: https://argon40.com/en-au/products/argon-one-v2-case-for-raspberry-pi-4
 dependencies: []
