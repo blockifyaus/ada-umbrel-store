@@ -27,10 +27,11 @@ services:
       - ${APP_DATA_DIR}/argon_fan.py:/app/argon_fan.py:ro
       # Saved fan settings (curve, mode) — survives restarts and updates.
       - ${APP_DATA_DIR}/data:/data
-      # Argon ONE V2 fan MCU on the GPIO-header I2C bus. umbrelOS enables
-      # dtparam=i2c_arm=on by default on Raspberry Pi, so this device exists
-      # on a stock umbrelOS node; if I2C was never enabled the container will
-      # not start until it is (the app's description documents the fix).
-      - /dev/i2c-1:/dev/i2c-1
       # Host CPU temperature for the auto fan curve (read-only).
       - /sys/class/thermal:/sys/class/thermal:ro
+    # The Argon ONE V2 fan MCU on the GPIO-header I2C bus. umbrelOS enables
+    # dtparam=i2c_arm=on by default on Raspberry Pi, so this device exists on
+    # a stock umbrelOS node. Must be a `devices:` mapping (not a volume bind):
+    # only devices: grants the device-cgroup permission the I2C ioctls need.
+    devices:
+      - /dev/i2c-1:/dev/i2c-1
