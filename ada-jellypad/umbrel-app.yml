@@ -2,7 +2,7 @@ manifestVersion: 1
 id: ada-jellypad
 category: media
 name: JellyPad
-version: "1.0.0"
+version: "1.0.1"
 tagline: Couch-first Jellyfin client, fully playable with an Xbox controller
 description: >-
   JellyPad is a media-center client built for the couch and for Steam Big Picture.
@@ -26,7 +26,7 @@ description: >-
   middleman server). It is served on its own port so a game-console browser can
   open it directly without an umbrelOS login — the Jellyfin sign-in inside the app
   is the access control.
-releaseNotes: ""
+releaseNotes: "Fix login against Jellyfin 12.x: send the client-identification Authorization header (MediaBrowser Client/Device/DeviceId/Version) that Jellyfin 12 requires — previously every sign-in failed with HTTP 400 (request.App null)."
 developer: Ada
 website: ""
 dependencies: []

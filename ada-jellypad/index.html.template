@@ -274,6 +274,8 @@ a { color: var(--accent); }
    ========================================================================== */
 "use strict";
 
+const APP_VERSION = "1.0.1";
+
 /* ----------------------------------------------------------------------------
    1. DEFAULT CONTROL SCHEME  (the part you are most likely to tweak)
 
@@ -444,6 +446,31 @@ const Api = {
 
   setBase(b) { this.base = String(b || "").replace(/\/+$/, ""); },
 
+  // Stable per-install device id so Jellyfin recognises this client.
+  deviceId() {
+    let id = "";
+    try { id = localStorage.getItem("jellypad.deviceId") || ""; } catch (e) {}
+    if (!id) {
+      id = "jellypad-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      try { localStorage.setItem("jellypad.deviceId", id); } catch (e) {}
+    }
+    return id;
+  },
+
+  // Jellyfin 12+ reads client identity from this header (Client -> "App");
+  // without it /Users/AuthenticateByName throws and returns HTTP 400.
+  // Mirrors the official web client's setRequestHeaders().
+  authHeader() {
+    const parts = [
+      'Client="JellyPad"',
+      'Device="JellyPad"',
+      'DeviceId="' + this.deviceId() + '"',
+      'Version="' + APP_VERSION + '"',
+    ];
+    if (this.token) parts.push('Token="' + this.token + '"');
+    return "MediaBrowser " + parts.join(", ");
+  },
+
   url(path, params) {
     let u = this.base + path;
     const q = new URLSearchParams(params || {});
@@ -458,6 +485,7 @@ const Api = {
   async req(path, opts) {
     opts = opts || {};
     const headers = {};
+    headers["Authorization"] = this.authHeader();
     const method = opts.method || "GET";
     if (method !== "GET") {
       headers["Content-Type"] = "application/json";
@@ -483,9 +511,11 @@ const Api = {
   },
 
   async authenticate(username, password) {
+    const headers = { "Content-Type": "application/json" };
+    headers["Authorization"] = this.authHeader();
     const res = await fetch(this.base + "/Users/AuthenticateByName", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ Username: username, Pw: password }),
     });
     if (res.status === 401) throw new Error("Incorrect username or password");
