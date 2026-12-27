@@ -1,0 +1,42 @@
+manifestVersion: 1
+id: ada-jellypad
+category: media
+name: JellyPad
+version: "1.0.0"
+tagline: Couch-first Jellyfin client, fully playable with an Xbox controller
+description: >-
+  JellyPad is a media-center client built for the couch and for Steam Big Picture.
+  Point it at your Jellyfin server, sign in once, and drive everything with a
+  gamepad — no keyboard or mouse required.
+
+
+  - Big-tile browsing of your libraries (Movies, Shows, Continue watching, Search)
+
+  - Details screen with plot, cast and a one-press Play
+
+  - In-player controls: pause, seek ±10s / ±30s, volume, subtitle & audio track picker
+
+  - Remap every button: Settings → Controller → rebind any action to any button,
+    axis or key, then export/import the scheme as JSON
+
+  - On-screen keyboard for controller-only text entry
+
+
+  JellyPad talks straight to your Jellyfin server over the local network (no
+  middleman server). It is served on its own port so a game-console browser can
+  open it directly without an umbrelOS login — the Jellyfin sign-in inside the app
+  is the access control.
+releaseNotes: ""
+developer: Ada
+website: ""
+dependencies: []
+repo: https://github.com/blockifyaus/ada-umbrel-store
+support: https://github.com/blockifyaus/ada-umbrel-store/issues
+port: 4012
+icon: https://raw.githubusercontent.com/blockifyaus/ada-umbrel-store/main/ada-jellypad/icon.png
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: Ada
+submission: https://github.com/blockifyaus/ada-umbrel-store

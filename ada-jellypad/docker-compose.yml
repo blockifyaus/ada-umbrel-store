@@ -1,0 +1,19 @@
+services:
+
+  # JellyPad is a companion client launched from Steam Big Picture, so it is exposed on a
+  # raw host port instead of behind app_proxy: a game-console browser cannot present the
+  # umbrelOS login cookie, and fronting it would lock the couch out. Access control is the
+  # Jellyfin sign-in performed inside the app itself.
+  #
+  # SECURITY: keep this port LAN / Tailscale-only. Do NOT port-forward 4012 to the public
+  # internet — anyone who can reach it can attempt Jellyfin logins.
+  web:
+    # Multi-arch (amd64 + arm64) digest, pinned. nginx serves the single rendered file.
+    image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    restart: on-failure
+    ports:
+      # host 4012 -> container 80 (nginx default). Unique; avoids 80/443/2000 and 40000-49999.
+      - "4012:80"
+    volumes:
+      # umbrelOS renders index.html.template -> ${APP_DATA_DIR}/index.html on install/update.
+      - ${APP_DATA_DIR}/index.html:/usr/share/nginx/html/index.html:ro
