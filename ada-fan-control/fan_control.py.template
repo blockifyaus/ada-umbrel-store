@@ -458,7 +458,9 @@ class PwmWriter:
                         pass
                 write_str(pwm_sensor["path"], str(value))
                 back = read_int(pwm_sensor["path"])
-                if back is not None and abs(back - value) > 1:
+                # drivers may clamp/round slightly — only flag real refusals
+                tolerance = max(2, (hi - lo) // 100)
+                if back is not None and abs(back - value) > tolerance:
                     self.error = ("pwm read-back mismatch (wrote " + str(value) +
                                   ", reads " + str(back) + ")")
                 else:
