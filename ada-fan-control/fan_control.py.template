@@ -421,6 +421,20 @@ class PwmWriter:
         self.applied = None      # last duty applied (percent)
         self.manual = False      # True once we switched a chip to manual PWM
         self.enabled_paths = []  # enable files we flipped to manual
+        self.force_next = False  # an apply happened outside the daemon loop:
+                                 # re-apply the configured target immediately
+
+    def mark_external(self):
+        with self.lock:
+            self.force_next = True
+
+    def applied_and_force(self):
+        with self.lock:
+            return self.applied, self.force_next
+
+    def clear_force(self):
+        with self.lock:
+            self.force_next = False
 
     def set_duty(self, pwm_sensor, pct):
         """Apply a fan duty 0-100. Raises FanError on write failure."""
@@ -526,7 +540,6 @@ def sim_temp():
 
 def daemon_loop(running):
     """Temperature -> fan duty loop over the selected PWM output."""
-    last_applied = None
     pending_reduction_since = None
     while running():
         try:
@@ -574,13 +587,24 @@ def daemon_loop(running):
             rpm = read_sensor_rpm(fsel) if fsel else None
             HISTORY.append((time.time(), temp, target, rpm))
 
-            if last_applied is not None and abs(target - last_applied) < DEADBAND:
+            # Baseline for deadband/damping is the duty ACTUALLY applied last,
+            # including applies made outside this loop (the "test fan" button).
+            # A loop-local cache goes stale after an external apply, and the
+            # deadband would then suppress the re-apply — leaving the fan stuck
+            # at the test speed instead of returning to the curve.
+            applied_now, force = FAN.applied_and_force()
+            if force:
+                FAN.clear_force()
+
+            if (not force and applied_now is not None
+                    and abs(target - applied_now) < DEADBAND):
                 pending_reduction_since = None
                 time.sleep(POLL_SECONDS)
                 continue
 
-            if (cfg["damping"] and last_applied is not None
-                    and target < last_applied):
+            # Flutter damping only matters for temperature-driven (auto) duty
+            if (not force and cfg["damping"] and cfg["mode"] == "auto"
+                    and applied_now is not None and target < applied_now):
                 if pending_reduction_since is None:
                     pending_reduction_since = time.time()
                     time.sleep(POLL_SECONDS)
@@ -592,7 +616,6 @@ def daemon_loop(running):
             pending_reduction_since = None
             try:
                 FAN.set_duty(psel, target)
-                last_applied = target
             except FanError:
                 set_run_error("Fan output write failing - see app logs.")
                 time.sleep(30)  # back off after write errors
@@ -769,7 +792,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="row">
         <button class="btn" id="applyManual">Apply</button>
         <button class="btn ghost" id="testFan">Test fan now</button>
-        <span class="muted">Test applies immediately without saving</span>
+        <span class="muted">Test applies immediately — the curve takes over again automatically</span>
       </div>
     </div>
 
@@ -1216,6 +1239,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": False, "error": "no PWM output found"})
                 return
             try:
+                FAN.mark_external()
                 with FAN_LOCK:
                     FAN.set_duty(psel, duty)
                 self._send(200, {"ok": True, "duty": max(0, min(100, duty))})

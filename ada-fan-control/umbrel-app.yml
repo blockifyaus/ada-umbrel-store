@@ -2,7 +2,7 @@ manifestVersion: 1
 id: ada-fan-control
 category: utilities
 name: Fan Control
-version: "1.0.1"
+version: "1.0.2"
 tagline: Temperature-controlled fan curves for x86 Umbrel machines, with a web GUI
 description: >-
   Fan Control runs temperature-controlled fan curves on x86 umbrelOS machines
@@ -50,7 +50,7 @@ description: >-
 
   Everything stays on your Umbrel: no network calls, no telemetry, pure
   standard-library Python in a pinned multi-arch image.
-releaseNotes: "Read-back check now tolerates driver-side clamping/rounding (amdgpu adjusts written PWM values slightly), so no false 'mismatch' errors."
+releaseNotes: "Bugfix: after using 'Test fan', the curve/manual duty now takes over again immediately. The control loop previously compared against a stale local value, so the deadband suppressed the re-apply and the fan stayed at the test speed. Flutter damping now only applies to auto (temperature-driven) mode."
 developer: Ada
 website: https://github.com/blockifyaus/ada-umbrel-store
 dependencies: []
