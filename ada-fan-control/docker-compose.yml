@@ -1,0 +1,34 @@
+services:
+
+  # umbrelOS reads this to front the app with its proxy + login (manifest port 4010).
+  app_proxy:
+    environment:
+      # Format: <app-id>_<docker-service-name>_1 — umbrelOS injects container names.
+      APP_HOST: ada-fan-control_app_1
+      # The app listens on 8080 inside the container.
+      APP_PORT: 8080
+
+  app:
+    # Multi-arch (arm64 + amd64) OCI image index digest, pinned. The app is
+    # pure Python standard library, so no pip installs or build steps are needed.
+    image: python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+    restart: on-failure
+    init: true
+    # Runs as root (the image default) on purpose: writing hwmon PWM attributes
+    # in sysfs needs root. The app writes only to its own data dir and to PWM
+    # sysfs files — it exposes no shell or file API.
+    command: ["python3", "/app/fan_control.py"]
+    environment:
+      - PORT=8080
+      # Set FAN_SIMULATE=1 here to run the GUI without hardware (demo mode).
+    volumes:
+      # Fan controller code, rendered from the top-level fan_control.py.template
+      # on every install/start/update (templates survive the update whitelist).
+      - ${APP_DATA_DIR}/fan_control.py:/app/fan_control.py:ro
+      # Saved fan settings (curve, mode, sensor choices) — survives restarts.
+      - ${APP_DATA_DIR}/data:/data
+      # Host sysfs, read-write: the app reads temperatures and fan RPMs and
+      # writes PWM duty to control fans (e.g. amdgpu GPU fans). Mounted at
+      # /host/sys so hwmon's internal symlinks (../../devices/...) resolve
+      # inside the bind instead of the container's read-only /sys.
+      - /sys:/host/sys

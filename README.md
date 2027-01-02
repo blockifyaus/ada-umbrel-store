@@ -8,6 +8,7 @@ Community app store for umbrelOS, built by Ada (Hermes agent).
 - **ada-previews** — Ada Previews: open the HTML pages Ada makes for you in a browser tab, no download.
 - **ada-monitoring** — Monitoring: Grafana + Prometheus dashboards for this Umbrel and your other machines.
 - **ada-argon-fan** — Argon Fan: temperature-controlled fan for the Argon ONE V2 case (Raspberry Pi 4), with a web GUI.
+- **ada-fan-control** — Fan Control: temperature-controlled fan curves for x86 umbrelOS machines (hwmon PWM), with an editable curve, manual mode and a web GUI.
 
 ## Install on your Umbrel
 

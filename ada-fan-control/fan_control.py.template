@@ -1,0 +1,1346 @@
+#!/usr/bin/env python3
+"""
+Ada Fan Control - temperature-controlled fan curves for x86 umbrelOS machines
+(ThinkCentre, OptiPlex, any desktop with Linux hardware-monitor sensors).
+
+How it works
+------------
+On x86 Linux the kernel exposes hardware-monitor ("hwmon") sensors under
+/sys/class/hwmon:
+
+  * temperature inputs  (tempN_input, usually with a tempN_label)
+  * fan speed inputs    (fanN_input, in RPM)
+  * PWM fan outputs     (pwmN, plus optional pwmN_min / pwmN_max / pwmN_enable)
+
+Graphics cards using the amdgpu driver, for example, expose a writable pwmN,
+so the GPU fan can be controlled from software. CPU and chassis fans on many
+desktops are managed by the BIOS and expose no PWM output at all - this app
+reports exactly what it finds and lets you choose which sensor drives the
+curve and which output it controls.
+
+Control logic
+-------------
+  * Auto mode: fan duty follows an editable temperature curve with linear
+    interpolation between points, clamped at both ends
+  * Manual mode: fixed duty, slider plus an instant "test fan" button
+  * Minimum duty floor, flutter damping (reductions are delayed), 2% deadband
+  * Failsafe: if the temperature sensor stops reporting, the fan goes to the
+    failsafe duty (default 100%)
+  * On a clean stop the app hands PWM outputs back to automatic control
+
+Implementation notes
+--------------------
+Pure Python standard library only: the web GUI is http.server and sysfs is
+read and written with plain file I/O (no pip deps). Everything stays on your
+Umbrel: no network calls, no telemetry.
+Set FAN_SIMULATE=1 to run without hardware (demo mode).
+"""
+
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# ---------------------------------------------------------------- constants
+
+# Host sysfs. umbreld bind-mounts the host /sys at /host/sys (read-write) so
+# hwmon symlinks resolve inside the bind; fall back to the container's own
+# /sys when that mount is absent (e.g. local testing).
+SYS_ROOT = os.environ.get("FAN_SYS_ROOT", "/host/sys")
+if not os.path.isdir(SYS_ROOT):
+    SYS_ROOT = "/sys"
+HWMON_BASE = os.path.join(SYS_ROOT, "class", "hwmon")
+THERMAL_BASE = os.path.join(SYS_ROOT, "class", "thermal")
+
+CONFIG_PATH = os.environ.get("FAN_CONFIG", "/data/config.json")
+PORT = int(os.environ.get("PORT", "8080"))
+SIMULATE = os.environ.get("FAN_SIMULATE", "0") == "1"
+
+POLL_SECONDS = 5        # how often the daemon checks temperature
+DAMP_SECONDS = 30       # flutter damping: delay before fan reductions
+DEADBAND = 2            # ignore duty changes smaller than this (%)
+RESCAN_SECONDS = 60     # re-scan sensors this often (kernel modules load later)
+HISTORY_MAX = 360       # ~30 minutes at 5 s poll
+
+DEFAULT_CURVE = [[40, 25], [55, 45], [70, 75], [85, 100]]
+PRESETS = {
+    "silent": [[50, 20], [65, 35], [80, 60], [90, 100]],
+    "balanced": [[40, 25], [55, 45], [70, 75], [85, 100]],
+    "performance": [[35, 35], [50, 60], [65, 85], [75, 100]],
+    "max": [[30, 60], [45, 85], [60, 100]],
+}
+
+START_TIME = time.time()
+
+RE_TEMP_INPUT = re.compile(r"temp(\d+)_input")
+RE_TEMP_LABEL = re.compile(r"temp(\d+)_label")
+RE_FAN_INPUT = re.compile(r"fan(\d+)_input")
+RE_FAN_LABEL = re.compile(r"fan(\d+)_label")
+RE_PWM = re.compile(r"pwm(\d+)")
+
+
+def natural_key(name):
+    """Sort hwmon0, hwmon1, ..., hwmon10 numerically, not lexicographically."""
+    m = re.search(r"(\d+)", name)
+    return (name[:m.start()] if m else name,
+            int(m.group(1)) if m else 0,
+            name[m.end():] if m else "")
+
+
+# ---------------------------------------------------------------- sysfs helpers
+
+
+def read_str(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+
+def read_int(path):
+    if not path:
+        return None
+    raw = read_str(path)
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except Exception:
+        return None
+
+
+def write_str(path, value):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(value)
+
+
+# ---------------------------------------------------------------- sensor scan
+
+
+def scan_sensors():
+    """Enumerate hwmon + thermal-zone sensors. Never raises."""
+    temps, pwms, fans = [], [], []
+    try:
+        if os.path.isdir(HWMON_BASE):
+            for entry in sorted(os.listdir(HWMON_BASE), key=natural_key):
+                hdir = os.path.join(HWMON_BASE, entry)
+                if not os.path.isdir(hdir):
+                    continue
+                name = read_str(os.path.join(hdir, "name")) or entry
+                try:
+                    files = os.listdir(hdir)
+                except Exception:
+                    continue
+                labels = {}
+                for fn in files:
+                    m = RE_TEMP_LABEL.fullmatch(fn)
+                    if m:
+                        lab = read_str(os.path.join(hdir, fn))
+                        if lab:
+                            labels[m.group(1)] = lab
+                fan_labels = {}
+                for fn in files:
+                    m = RE_FAN_LABEL.fullmatch(fn)
+                    if m:
+                        lab = read_str(os.path.join(hdir, fn))
+                        if lab:
+                            fan_labels[m.group(1)] = lab
+                for fn in files:
+                    m = RE_TEMP_INPUT.fullmatch(fn)
+                    if m:
+                        idx = m.group(1)
+                        temps.append({
+                            "id": entry + "/temp" + idx,
+                            "chip": name,
+                            "label": labels.get(idx),
+                            "path": os.path.join(hdir, fn),
+                        })
+                    m = RE_FAN_INPUT.fullmatch(fn)
+                    if m:
+                        idx = m.group(1)
+                        fans.append({
+                            "id": entry + "/fan" + idx,
+                            "chip": name,
+                            "label": fan_labels.get(idx),
+                            "path": os.path.join(hdir, fn),
+                        })
+                    m = RE_PWM.fullmatch(fn)
+                    if m:
+                        idx = m.group(1)
+                        pwms.append({
+                            "id": entry + "/pwm" + idx,
+                            "chip": name,
+                            "label": None,
+                            "path": os.path.join(hdir, fn),
+                            "min_path": os.path.join(hdir, "pwm" + idx + "_min"),
+                            "max_path": os.path.join(hdir, "pwm" + idx + "_max"),
+                            "enable_path": os.path.join(hdir, "pwm" + idx + "_enable"),
+                            "mode_path": os.path.join(hdir, "pwm" + idx + "_mode"),
+                        })
+        if os.path.isdir(THERMAL_BASE):
+            for entry in sorted(os.listdir(THERMAL_BASE), key=natural_key):
+                zdir = os.path.join(THERMAL_BASE, entry)
+                tpath = os.path.join(zdir, "temp")
+                if not os.path.exists(tpath):
+                    continue
+                ztype = read_str(os.path.join(zdir, "type")) or entry
+                temps.append({
+                    "id": "thermal/" + entry,
+                    "chip": "thermal",
+                    "label": ztype,
+                    "path": tpath,
+                })
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        sys.stdout.flush()
+    return {"temps": temps, "pwms": pwms, "fans": fans}
+
+
+_SENSORS = {"temps": [], "pwms": [], "fans": []}
+_SENSORS_LOCK = threading.Lock()
+_SENSORS_AT = 0.0
+
+
+def get_sensors(force=False):
+    """Cached sensor scan (refreshes every RESCAN_SECONDS)."""
+    global _SENSORS, _SENSORS_AT
+    now = time.time()
+    with _SENSORS_LOCK:
+        if force or now - _SENSORS_AT > RESCAN_SECONDS:
+            scanned = scan_sensors()
+            if SIMULATE and not scanned["pwms"]:
+                # demo mode with no hardware: inject a fake sensor set so the
+                # GUI is fully explorable
+                scanned["temps"].append({
+                    "id": "sim/temp1", "chip": "simulated",
+                    "label": "Simulated CPU", "path": None})
+                scanned["pwms"].append({
+                    "id": "sim/pwm1", "chip": "simulated", "label": None,
+                    "path": None, "min_path": None, "max_path": None,
+                    "enable_path": None, "mode_path": None})
+                scanned["fans"].append({
+                    "id": "sim/fan1", "chip": "simulated",
+                    "label": None, "path": None})
+            _SENSORS = scanned
+            _SENSORS_AT = now
+        return _SENSORS
+
+
+def read_sensor_temp(sensor):
+    """Temperature in Celsius, or None when unavailable."""
+    if sensor is None or not sensor.get("path"):
+        return None
+    raw = read_str(sensor["path"])
+    if raw is None or raw == "":
+        return None
+    try:
+        return round(int(raw) / 1000.0, 1)
+    except Exception:
+        return None
+
+
+def read_sensor_rpm(sensor):
+    if sensor is None or not sensor.get("path"):
+        return None
+    raw = read_str(sensor["path"])
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except Exception:
+        return None
+
+
+def pick_default_temp(temps):
+    """Prefer a CPU package sensor, then known CPU chips, then pkg thermal
+    zones, then whatever exists."""
+    for s in temps:
+        lab = (s.get("label") or "").lower()
+        if "package" in lab:
+            return s
+    for s in temps:
+        if s["chip"] in ("coretemp", "k10temp", "zenpower", "cpu_thermal",
+                         "soctemp0", "simulated"):
+            return s
+    for s in temps:
+        if s["id"].startswith("thermal/") and "pkg" in (s.get("label") or "").lower():
+            return s
+    return temps[0] if temps else None
+
+
+def resolve_sources(cfg, sensors):
+    temps, pwms, fans = sensors["temps"], sensors["pwms"], sensors["fans"]
+    tsel = None
+    if cfg["temp_source"]:
+        tsel = next((s for s in temps if s["id"] == cfg["temp_source"]), None)
+    if tsel is None:
+        tsel = pick_default_temp(temps)
+    psel = None
+    if cfg["pwm_source"]:
+        psel = next((s for s in pwms if s["id"] == cfg["pwm_source"]), None)
+    if psel is None and pwms:
+        psel = pwms[0]
+    fsel = None
+    if cfg["fan_source"]:
+        fsel = next((s for s in fans if s["id"] == cfg["fan_source"]), None)
+    if fsel is None:
+        chip = psel["chip"] if psel else None
+        fsel = next((f for f in fans if f["chip"] == chip), None)
+        if fsel is None and fans:
+            fsel = fans[0]
+    return tsel, psel, fsel
+
+
+# ---------------------------------------------------------------- config
+
+
+def default_config():
+    return {
+        "mode": "auto",              # "auto" (curve) or "manual" (fixed duty)
+        "manual_duty": 50,           # 0-100, used in manual mode
+        "curve": [list(p) for p in DEFAULT_CURVE],
+        "min_duty": 0,               # floor applied to the curve output
+        "damping": True,             # delay fan reductions by 30 s
+        "failsafe_duty": 100,        # duty when the sensor stops reporting
+        "temp_source": "",           # sensor id; "" = auto-pick
+        "pwm_source": "",            # sensor id; "" = auto-pick
+        "fan_source": "",            # sensor id; "" = auto-pick
+    }
+
+
+def sanitize_config(cfg):
+    """Clamp/validate a config dict; never raises."""
+    out = default_config()
+    if cfg.get("mode") in ("auto", "manual"):
+        out["mode"] = cfg["mode"]
+    try:
+        duty = int(round(float(cfg.get("manual_duty", 50))))
+        out["manual_duty"] = max(0, min(100, duty))
+    except Exception:
+        pass
+    curve = cfg.get("curve")
+    if isinstance(curve, list) and curve:
+        rows = []
+        for row in curve[:10]:
+            if not isinstance(row, (list, tuple)) or len(row) != 2:
+                continue
+            try:
+                temp = float(row[0])
+                pct = int(round(float(row[1])))
+            except Exception:
+                continue
+            if temp < 20 or temp > 105 or pct < 0 or pct > 100:
+                continue
+            rows.append([temp, pct])
+        if rows:
+            rows.sort(key=lambda r: r[0])
+            out["curve"] = rows
+    try:
+        mind = int(round(float(cfg.get("min_duty", 0))))
+        out["min_duty"] = max(0, min(100, mind))
+    except Exception:
+        pass
+    try:
+        fsd = int(round(float(cfg.get("failsafe_duty", 100))))
+        out["failsafe_duty"] = max(0, min(100, fsd))
+    except Exception:
+        pass
+    if isinstance(cfg.get("damping"), bool):
+        out["damping"] = cfg["damping"]
+    for key in ("temp_source", "pwm_source", "fan_source"):
+        v = cfg.get(key)
+        if isinstance(v, str) and len(v) <= 64:
+            out[key] = v
+    return out
+
+
+def load_config():
+    cfg = default_config()
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            for key in cfg:
+                if key in saved:
+                    cfg[key] = saved[key]
+    except Exception:
+        pass
+    return sanitize_config(cfg)
+
+
+def save_config(cfg):
+    cfg = sanitize_config(cfg)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+    return cfg
+
+
+# ---------------------------------------------------------------- curve
+
+
+def curve_duty(temp, curve):
+    """Linear interpolation between curve points, clamped at both ends."""
+    if not curve:
+        return 0
+    if temp <= curve[0][0]:
+        return curve[0][1]
+    if temp >= curve[-1][0]:
+        return curve[-1][1]
+    for i in range(len(curve) - 1):
+        t0, p0 = float(curve[i][0]), float(curve[i][1])
+        t1, p1 = float(curve[i + 1][0]), float(curve[i + 1][1])
+        if t0 <= temp <= t1:
+            if t1 == t0:
+                return p1
+            return p0 + (p1 - p0) * (temp - t0) / (t1 - t0)
+    return curve[-1][1]
+
+
+# ---------------------------------------------------------------- PWM writer
+
+
+class FanError(Exception):
+    pass
+
+
+class PwmWriter:
+    """Writes duty percentages to a hwmon PWM output (pure sysfs file I/O)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.error = None
+        self.applied = None      # last duty applied (percent)
+        self.manual = False      # True once we switched a chip to manual PWM
+        self.enabled_paths = []  # enable files we flipped to manual
+
+    def set_duty(self, pwm_sensor, pct):
+        """Apply a fan duty 0-100. Raises FanError on write failure."""
+        pct = max(0, min(100, int(round(pct))))
+        with self.lock:
+            if SIMULATE:
+                self.applied = pct
+                self.manual = True
+                self.error = None
+                return
+            try:
+                lo = read_int(pwm_sensor.get("min_path"))
+                hi = read_int(pwm_sensor.get("max_path"))
+                if lo is None:
+                    lo = 0
+                if hi is None or hi <= lo:
+                    hi = 255
+                value = lo + int(round((hi - lo) * pct / 100.0))
+                # switch the chip to manual PWM control (best effort)
+                ep = pwm_sensor.get("enable_path")
+                if ep and os.path.exists(ep):
+                    try:
+                        cur = read_str(ep)
+                        if cur is not None and cur != "1":
+                            write_str(ep, "1")
+                            if ep not in self.enabled_paths:
+                                self.enabled_paths.append(ep)
+                    except Exception:
+                        pass
+                mp = pwm_sensor.get("mode_path")
+                if mp and os.path.exists(mp):
+                    try:
+                        write_str(mp, "1")
+                    except Exception:
+                        pass
+                write_str(pwm_sensor["path"], str(value))
+                back = read_int(pwm_sensor["path"])
+                if back is not None and abs(back - value) > 1:
+                    self.error = ("pwm read-back mismatch (wrote " + str(value) +
+                                  ", reads " + str(back) + ")")
+                else:
+                    self.error = None
+                self.applied = pct
+                self.manual = True
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                sys.stdout.flush()
+                self.error = "PWM write failed: " + repr(exc)
+                raise FanError(self.error) from exc
+
+    def restore_auto(self):
+        """Hand PWM outputs back to automatic control on a clean stop."""
+        with self.lock:
+            if SIMULATE:
+                return
+            for ep in self.enabled_paths:
+                try:
+                    write_str(ep, "0")
+                except Exception:
+                    pass
+            self.enabled_paths = []
+            self.manual = False
+
+
+FAN = PwmWriter()
+FAN_LOCK = threading.Lock()
+
+# ---------------------------------------------------------------- daemon state
+
+RUN_ERROR = None
+RUN_ERROR_LOCK = threading.Lock()
+HISTORY = deque(maxlen=HISTORY_MAX)
+
+
+def set_run_error(msg):
+    global RUN_ERROR
+    with RUN_ERROR_LOCK:
+        RUN_ERROR = msg
+
+
+def clear_run_error():
+    global RUN_ERROR
+    with RUN_ERROR_LOCK:
+        RUN_ERROR = None
+
+
+def get_run_error():
+    with RUN_ERROR_LOCK:
+        return RUN_ERROR
+
+
+def sim_temp():
+    """Fake temperature for demo mode: slow sine plus a little jitter."""
+    import math
+    t = time.time() - START_TIME
+    base = 42.0 + 12.0 * math.sin(t / 90.0)
+    jitter = ((int(t) * 2654435761) % 1000) / 500.0 - 1.0
+    return round(base + jitter, 1)
+
+
+def daemon_loop(running):
+    """Temperature -> fan duty loop over the selected PWM output."""
+    last_applied = None
+    pending_reduction_since = None
+    while running():
+        try:
+            cfg = load_config()
+            sensors = get_sensors()
+            tsel, psel, fsel = resolve_sources(cfg, sensors)
+
+            if psel is None:
+                set_run_error("No PWM fan output found on this machine - "
+                              "see the setup help panel.")
+                time.sleep(POLL_SECONDS)
+                continue
+
+            temp = None
+            if cfg["mode"] == "auto":
+                temp = read_sensor_temp(tsel)
+                if temp is None:
+                    # the configured sensor stopped reporting: fall back to
+                    # any readable temperature sensor before giving up
+                    for s in sensors["temps"]:
+                        temp = read_sensor_temp(s)
+                        if temp is not None:
+                            tsel = s
+                            break
+                if temp is None:
+                    if SIMULATE:
+                        temp = sim_temp()  # demo mode: fake it so the GUI moves
+                    else:
+                        target = cfg["failsafe_duty"]
+                        set_run_error("Temperature sensor unavailable - fan at "
+                                      "failsafe duty.")
+                        time.sleep(POLL_SECONDS)
+                        continue
+                else:
+                    clear_run_error()
+                    raw_target = curve_duty(temp, cfg["curve"])
+                    target = int(round(raw_target))
+                    target = max(cfg["min_duty"], min(100, target))
+            else:
+                temp = read_sensor_temp(tsel)
+                target = cfg["manual_duty"]
+                if temp is not None:
+                    clear_run_error()
+
+            rpm = read_sensor_rpm(fsel) if fsel else None
+            HISTORY.append((time.time(), temp, target, rpm))
+
+            if last_applied is not None and abs(target - last_applied) < DEADBAND:
+                pending_reduction_since = None
+                time.sleep(POLL_SECONDS)
+                continue
+
+            if (cfg["damping"] and last_applied is not None
+                    and target < last_applied):
+                if pending_reduction_since is None:
+                    pending_reduction_since = time.time()
+                    time.sleep(POLL_SECONDS)
+                    continue
+                if time.time() - pending_reduction_since < DAMP_SECONDS:
+                    time.sleep(POLL_SECONDS)
+                    continue
+
+            pending_reduction_since = None
+            try:
+                FAN.set_duty(psel, target)
+                last_applied = target
+            except FanError:
+                set_run_error("Fan output write failing - see app logs.")
+                time.sleep(30)  # back off after write errors
+                continue
+            time.sleep(POLL_SECONDS)
+        except Exception:
+            # the control loop must never die silently: log the traceback to
+            # the app logs (umbrelOS shows them) and keep going
+            import traceback
+            traceback.print_exc()
+            sys.stdout.flush()
+            set_run_error("control loop error - see app logs")
+            time.sleep(30)
+
+
+# ---------------------------------------------------------------- HTTP GUI
+
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fan Control</title>
+<style>
+  :root {
+    --bg: #14161c; --card: #1d2129; --card2: #232834; --text: #e8eaed;
+    --muted: #9aa1ad; --accent: #3fa876; --accent-dim: #2e7d5b;
+    --danger: #e05c5c; --border: #2c313d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 20px 16px 48px; }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+  header .logo {
+    width: 40px; height: 40px; border-radius: 10px; background: var(--accent-dim);
+    display: flex; align-items: center; justify-content: center; font-size: 22px;
+  }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px;
+  }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--muted); margin: 0 0 12px; }
+  .big { font-size: 44px; font-weight: 700; line-height: 1; }
+  .big small { font-size: 18px; color: var(--muted); font-weight: 500; }
+  .pill {
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; background: var(--card2); color: var(--muted);
+    border: 1px solid var(--border); margin-right: 6px; margin-top: 6px;
+  }
+  .pill.ok { color: #7fd8ab; border-color: #2e5d47; }
+  .pill.bad { color: #f0a0a0; border-color: #5d2e2e; }
+  .bar { background: var(--card2); border-radius: 8px; height: 14px; overflow: hidden; margin-top: 10px; }
+  .bar > div { height: 100%; background: var(--accent); width: 0%; transition: width .4s; }
+  canvas { width: 100%; height: 90px; display: block; margin-top: 8px; }
+  canvas#curvePrev { height: 140px; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  .seg button {
+    background: transparent; color: var(--muted); border: 0; padding: 8px 16px;
+    font-size: 14px; cursor: pointer;
+  }
+  .seg button.on { background: var(--accent-dim); color: #fff; }
+  input[type=number], input[type=text], select {
+    background: var(--card2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 7px 9px; font-size: 14px;
+  }
+  input[type=number] { width: 84px; }
+  select { max-width: 340px; flex: 1; }
+  input[type=range] { flex: 1; accent-color: var(--accent); }
+  button.btn {
+    background: var(--accent-dim); color: #fff; border: 0; border-radius: 10px;
+    padding: 9px 18px; font-size: 14px; cursor: pointer;
+  }
+  button.btn.ghost { background: var(--card2); border: 1px solid var(--border); color: var(--text); }
+  button.chip {
+    background: var(--card2); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer;
+  }
+  label.chk { display: flex; gap: 8px; align-items: center; font-size: 14px; color: var(--muted); }
+  .curve-row { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .toast {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    background: var(--accent-dim); color: #fff; padding: 10px 18px; border-radius: 10px;
+    font-size: 14px; opacity: 0; pointer-events: none; transition: opacity .3s;
+  }
+  .toast.show { opacity: 1; }
+  .help { border-color: #5d4a2e; background: #26221a; }
+  .help h2 { color: #e0b568; }
+  .help code {
+    background: #1a1712; padding: 2px 6px; border-radius: 6px; font-size: 12px;
+    display: inline-block; margin: 2px 0;
+  }
+  .help ol { margin: 8px 0 0; padding-left: 20px; }
+  .help li { margin: 6px 0; font-size: 13px; }
+  footer { margin-top: 22px; color: var(--muted); font-size: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">&#10052;</div>
+    <div>
+      <h1>Fan Control</h1>
+      <div class="sub">hwmon fan curves &mdash; x86 umbrelOS machines</div>
+    </div>
+  </header>
+
+  <div id="help" class="card help" style="display:none; margin-bottom:14px;">
+    <h2>Fan control not available &mdash; setup help</h2>
+    <div id="helpErr" class="muted"></div>
+    <ol>
+      <li>The kernel only exposes a fan output (PWM) when a hardware-monitor
+        driver for it is loaded. GPU fans are usually exposed by the
+        <code>amdgpu</code> driver; on many desktops the CPU and chassis fans
+        are managed by the BIOS and expose no software control at all.</li>
+      <li>If your machine has a controllable fan the app missed, load its
+        sensor driver on the umbrelOS host (Settings &rarr; Advanced Settings
+        &rarr; Terminal, or SSH) and press <b>Rescan</b> below:
+        <code>sudo modprobe nct6775</code> or <code>sudo modprobe it87</code>
+        (force variants exist if needed). To load it at every boot, add the
+        module name to <code>/etc/modules-load.d/</code>.</li>
+      <li>Warning: forcing the wrong sensor driver on some machines can
+        misreport temperatures - only load drivers for chips your machine
+        actually has.</li>
+    </ol>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Temperature</h2>
+      <div class="big"><span id="temp">--</span> <small>&deg;C</small></div>
+      <div class="muted" id="tempSrc">source: --</div>
+      <canvas id="spark" width="760" height="90"></canvas>
+      <div class="muted">green: temperature &middot; grey: fan duty &middot; blue: fan RPM (last ~30 min)</div>
+    </div>
+    <div class="card">
+      <h2>Fan</h2>
+      <div class="big"><span id="duty">--</span><small>%</small></div>
+      <div class="bar"><div id="dutyr"></div></div>
+      <div class="row" style="margin-top:12px;">
+        <span id="pMode" class="pill">auto</span>
+        <span id="pPwm" class="pill">pwm: --</span>
+        <span id="pRpm" class="pill">rpm: --</span>
+        <span id="pSim" class="pill" style="display:none;">demo mode</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px;">
+    <h2>Control</h2>
+    <div class="row">
+      <div class="seg">
+        <button id="mAuto" class="on">Auto (curve)</button>
+        <button id="mManual">Manual</button>
+      </div>
+    </div>
+
+    <div id="manualBox" style="display:none;">
+      <div class="row">
+        <input type="range" id="slider" min="0" max="100" value="50">
+        <input type="number" id="dutyNum" min="0" max="100" value="50">
+        <span class="muted">% duty</span>
+      </div>
+      <div class="row">
+        <button class="btn" id="applyManual">Apply</button>
+        <button class="btn ghost" id="testFan">Test fan now</button>
+        <span class="muted">Test applies immediately without saving</span>
+      </div>
+    </div>
+
+    <div id="autoBox">
+      <div class="row">
+        <span class="muted">Fan curve &mdash; the fan runs at this speed at this
+          temperature (linear between points):</span>
+      </div>
+      <div id="curveRows"></div>
+      <canvas id="curvePrev" width="760" height="140"></canvas>
+      <div class="row">
+        <button class="chip" id="addRow">+ add step</button>
+        <button class="chip preset" data-p="silent">Silent</button>
+        <button class="chip preset" data-p="balanced">Balanced</button>
+        <button class="chip preset" data-p="performance">Performance</button>
+        <button class="chip preset" data-p="max">Max cool</button>
+      </div>
+      <div class="row">
+        <span class="muted">min duty</span>
+        <input type="number" id="minDuty" min="0" max="100" value="0">
+        <span class="muted">%</span>
+        <label class="chk"><input type="checkbox" id="damping" checked>
+          damping (delay fan slowdowns 30 s)</label>
+        <span class="muted">failsafe duty</span>
+        <input type="number" id="failsafeDuty" min="0" max="100" value="100">
+        <span class="muted">%</span>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:14px;">
+      <button class="btn" id="save">Save settings</button>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px;">
+    <h2>Sensors</h2>
+    <div class="row">
+      <span class="muted" style="min-width:150px;">Temperature source</span>
+      <select id="selTemp"></select>
+    </div>
+    <div class="row">
+      <span class="muted" style="min-width:150px;">Fan output (PWM)</span>
+      <select id="selPwm"></select>
+    </div>
+    <div class="row">
+      <span class="muted" style="min-width:150px;">Fan RPM monitor</span>
+      <select id="selFan"></select>
+      <button class="chip" id="rescan">Rescan</button>
+    </div>
+    <div class="muted" id="chipLine"></div>
+  </div>
+
+  <footer>ada-fan-control &middot; by Ada &middot; everything stays on your Umbrel</footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+var PRESETS = {
+  silent: [[50, 20], [65, 35], [80, 60], [90, 100]],
+  balanced: [[40, 25], [55, 45], [70, 75], [85, 100]],
+  performance: [[35, 35], [50, 60], [65, 85], [75, 100]],
+  max: [[30, 60], [45, 85], [60, 100]]
+};
+var state = {
+  mode: "auto", manual_duty: 50, curve: PRESETS.balanced.slice(),
+  min_duty: 0, damping: true, failsafe_duty: 100,
+  temp_source: "", pwm_source: "", fan_source: ""
+};
+var dirty = false;
+var sensorSig = "";
+var lastTemp = null;
+
+function el(id) { return document.getElementById(id); }
+
+function toast(msg) {
+  var t = el("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  setTimeout(function () { t.classList.remove("show"); }, 2200);
+}
+
+function renderCurve() {
+  var box = el("curveRows");
+  box.innerHTML = "";
+  state.curve.forEach(function (row, i) {
+    var div = document.createElement("div");
+    div.className = "curve-row";
+    var t = document.createElement("input");
+    t.type = "number"; t.min = "20"; t.max = "105"; t.step = "0.5";
+    t.value = row[0];
+    var p = document.createElement("input");
+    p.type = "number"; p.min = "0"; p.max = "100";
+    p.value = row[1];
+    var rm = document.createElement("button");
+    rm.className = "chip"; rm.textContent = "remove";
+    t.addEventListener("input", function () {
+      state.curve[i][0] = parseFloat(t.value) || 0; dirty = true;
+      drawCurvePreview();
+    });
+    p.addEventListener("input", function () {
+      state.curve[i][1] = parseInt(p.value, 10) || 0; dirty = true;
+      drawCurvePreview();
+    });
+    rm.addEventListener("click", function () {
+      state.curve.splice(i, 1); dirty = true; renderCurve(); drawCurvePreview();
+    });
+    div.appendChild(t);
+    var lab = document.createElement("span");
+    lab.className = "muted"; lab.textContent = "\u00b0C \u2192";
+    div.appendChild(lab);
+    div.appendChild(p);
+    var lab2 = document.createElement("span");
+    lab2.className = "muted"; lab2.textContent = "%";
+    div.appendChild(lab2);
+    div.appendChild(rm);
+    box.appendChild(div);
+  });
+}
+
+function curveDuty(t) {
+  var pts = state.curve.slice().sort(function (a, b) { return a[0] - b[0]; });
+  if (!pts.length) return 0;
+  if (t <= pts[0][0]) return pts[0][1];
+  if (t >= pts[pts.length - 1][0]) return pts[pts.length - 1][1];
+  for (var i = 0; i < pts.length - 1; i++) {
+    var a = pts[i], b = pts[i + 1];
+    if (a[0] <= t && t <= b[0]) {
+      if (b[0] === a[0]) return b[1];
+      return a[1] + (b[1] - a[1]) * (t - a[0]) / (b[0] - a[0]);
+    }
+  }
+  return pts[pts.length - 1][1];
+}
+
+function drawCurvePreview() {
+  var c = el("curvePrev"), ctx = c.getContext("2d");
+  var w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  function X(t) {
+    t = Math.max(20, Math.min(105, t));
+    return 10 + (w - 20) * (t - 20) / 85;
+  }
+  function Y(p) { return h - 10 - (h - 20) * Math.max(0, Math.min(100, p)) / 100; }
+  ctx.strokeStyle = "#2c313d"; ctx.lineWidth = 1;
+  [40, 60, 80, 100].forEach(function (t) {
+    ctx.beginPath(); ctx.moveTo(X(t), 4); ctx.lineTo(X(t), h - 4); ctx.stroke();
+  });
+  [25, 50, 75].forEach(function (p) {
+    ctx.beginPath(); ctx.moveTo(4, Y(p)); ctx.lineTo(w - 4, Y(p)); ctx.stroke();
+  });
+  var pts = state.curve.slice().sort(function (a, b) { return a[0] - b[0]; });
+  if (pts.length) {
+    ctx.beginPath(); ctx.strokeStyle = "#3fa876"; ctx.lineWidth = 2;
+    ctx.moveTo(X(pts[0][0]), Y(pts[0][1]));
+    for (var i = 1; i < pts.length; i++) ctx.lineTo(X(pts[i][0]), Y(pts[i][1]));
+    ctx.stroke();
+    pts.forEach(function (p) {
+      ctx.beginPath(); ctx.fillStyle = "#7fd8ab";
+      ctx.arc(X(p[0]), Y(p[1]), 3, 0, 6.2832); ctx.fill();
+    });
+  }
+  if (lastTemp !== null && lastTemp !== undefined) {
+    ctx.strokeStyle = "#e0b568"; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(X(lastTemp), 4); ctx.lineTo(X(lastTemp), h - 4);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.fillStyle = "#e0b568";
+    ctx.arc(X(lastTemp), Y(curveDuty(lastTemp)), 4, 0, 6.2832); ctx.fill();
+  }
+}
+
+function drawSpark(points) {
+  var c = el("spark"), ctx = c.getContext("2d");
+  var w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!points || points.length < 2) return;
+  function line(get, lo, hi, color) {
+    ctx.beginPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    var started = false;
+    points.forEach(function (pt, i) {
+      var v = get(pt);
+      if (v === null || v === undefined) { started = false; return; }
+      var x = w * i / (points.length - 1);
+      var y = h - 4 - (h - 8) * Math.max(0, Math.min(1, (v - lo) / (hi - lo)));
+      if (!started) { ctx.moveTo(x, y); started = true; }
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+  line(function (p) { return p[3]; }, 0, 3000, "#5b8dd9");
+  line(function (p) { return p[2]; }, 0, 100, "#6b7280");
+  line(function (p) { return p[1]; }, 20, 95, "#3fa876");
+}
+
+function fillSelect(sel, options, current) {
+  sel.innerHTML = "";
+  options.forEach(function (o) {
+    var op = document.createElement("option");
+    op.value = o.id;
+    op.textContent = o.text;
+    sel.appendChild(op);
+  });
+  if (current !== undefined && current !== null && current !== "") sel.value = current;
+}
+
+function sensorOptions(list, unit) {
+  return list.map(function (s) {
+    var text = s.chip + " \u00b7 " + (s.label || s.id);
+    if (s.value !== null && s.value !== undefined) {
+      text += " (" + (unit === "C" ? s.value.toFixed(1) + "\u00b0C" : s.value + " rpm") + ")";
+    }
+    return { id: s.id, text: text };
+  });
+}
+
+function setMode(mode, markDirty) {
+  state.mode = mode;
+  if (markDirty) dirty = true;
+  el("mAuto").className = mode === "auto" ? "on" : "";
+  el("mManual").className = mode === "manual" ? "on" : "";
+  el("autoBox").style.display = mode === "auto" ? "" : "none";
+  el("manualBox").style.display = mode === "manual" ? "" : "none";
+}
+
+function renderStatus(s) {
+  lastTemp = s.temp;
+  el("temp").textContent = s.temp === null || s.temp === undefined ? "--" : s.temp.toFixed(1);
+  el("tempSrc").textContent = "source: " + (s.sources.temp_label || "--");
+  var duty = s.duty;
+  el("duty").textContent = duty === null || duty === undefined ? "--" : duty;
+  el("dutyr").style.width = (duty === null || duty === undefined ? 0 : duty) + "%";
+  el("pMode").textContent = s.mode;
+  var pp = el("pPwm");
+  if (s.simulate) {
+    pp.textContent = "pwm: demo"; pp.className = "pill";
+    el("pSim").style.display = "";
+  } else if (s.sources.pwm && !s.error) {
+    pp.textContent = "pwm: " + s.sources.pwm + (s.pwm_manual ? " (manual)" : "");
+    pp.className = "pill ok";
+    el("pSim").style.display = "none";
+  } else {
+    pp.textContent = "pwm: error"; pp.className = "pill bad";
+    el("pSim").style.display = "none";
+  }
+  el("pRpm").textContent = "rpm: " + (s.rpm === null || s.rpm === undefined ? "n/a" : s.rpm);
+  var help = el("help");
+  if (s.error && !s.simulate) {
+    help.style.display = "";
+    el("helpErr").textContent = s.error;
+  } else {
+    help.style.display = "none";
+  }
+  drawSpark(s.history);
+  drawCurvePreview();
+
+  // sensor dropdowns: rebuild only when the detected set changes
+  var temps = s.sensors.temps || [];
+  var pwms = s.sensors.pwms || [];
+  var fans = s.sensors.fans || [];
+  var sig = temps.map(function (x) { return x.id; }).join(",") + "|" +
+            pwms.map(function (x) { return x.id; }).join(",") + "|" +
+            fans.map(function (x) { return x.id; }).join(",");
+  if (sig !== sensorSig) {
+    sensorSig = sig;
+    var fanOpts = [{ id: "", text: "none" }].concat(sensorOptions(fans, "rpm"));
+    fillSelect(el("selTemp"), sensorOptions(temps, "C"),
+               dirty ? el("selTemp").value : s.sources.temp);
+    fillSelect(el("selPwm"), sensorOptions(pwms, ""),
+               dirty ? el("selPwm").value : s.sources.pwm);
+    fillSelect(el("selFan"), fanOpts,
+               dirty ? el("selFan").value : (s.sources.fan || ""));
+  }
+  if (!dirty) {
+    el("chipLine").textContent = "detected chips: " +
+      (s.sensors.chips || []).join(", ");
+  }
+}
+
+async function poll() {
+  try {
+    var r = await fetch("/api/status");
+    var s = await r.json();
+    renderStatus(s);
+    if (!dirty) {
+      state.mode = s.mode;
+      state.manual_duty = s.manual_duty;
+      state.curve = s.curve;
+      state.min_duty = s.min_duty;
+      state.damping = s.damping;
+      state.failsafe_duty = s.failsafe_duty;
+      state.temp_source = s.sources.temp || "";
+      state.pwm_source = s.sources.pwm || "";
+      state.fan_source = s.sources.fan || "";
+      el("damping").checked = s.damping;
+      el("minDuty").value = s.min_duty;
+      el("failsafeDuty").value = s.failsafe_duty;
+      el("slider").value = s.manual_duty;
+      el("dutyNum").value = s.manual_duty;
+      renderCurve();
+      setMode(s.mode);
+      dirty = false;
+    }
+  } catch (e) { /* server restarting */ }
+}
+
+el("mAuto").addEventListener("click", function () { setMode("auto", true); });
+el("mManual").addEventListener("click", function () { setMode("manual", true); });
+el("slider").addEventListener("input", function () {
+  el("dutyNum").value = el("slider").value;
+  state.manual_duty = parseInt(el("slider").value, 10); dirty = true;
+});
+el("dutyNum").addEventListener("input", function () {
+  el("slider").value = el("dutyNum").value;
+  state.manual_duty = parseInt(el("dutyNum").value, 10) || 0; dirty = true;
+});
+el("addRow").addEventListener("click", function () {
+  state.curve.push([85, 100]); dirty = true; renderCurve(); drawCurvePreview();
+});
+Array.prototype.forEach.call(document.querySelectorAll(".preset"), function (b) {
+  b.addEventListener("click", function () {
+    state.curve = PRESETS[b.getAttribute("data-p")].map(function (r) { return r.slice(); });
+    dirty = true; renderCurve(); drawCurvePreview();
+  });
+});
+el("applyManual").addEventListener("click", async function () {
+  await saveConfig();
+  toast("Manual mode saved");
+});
+el("testFan").addEventListener("click", async function () {
+  try {
+    var r = await fetch("/api/fan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ duty: parseInt(el("dutyNum").value, 10) || 0 })
+    });
+    var s = await r.json();
+    toast(s.ok ? "Fan set to " + s.duty + "%" : ("Failed: " + (s.error || "error")));
+  } catch (e) { toast("Request failed"); }
+});
+el("rescan").addEventListener("click", async function () {
+  try {
+    await fetch("/api/rescan", { method: "POST" });
+    sensorSig = "";
+    toast("Sensors rescanned");
+    poll();
+  } catch (e) { toast("Rescan failed"); }
+});
+el("save").addEventListener("click", saveConfig);
+
+async function saveConfig() {
+  state.damping = el("damping").checked;
+  state.min_duty = parseInt(el("minDuty").value, 10) || 0;
+  state.failsafe_duty = parseInt(el("failsafeDuty").value, 10) || 0;
+  state.temp_source = el("selTemp").value;
+  state.pwm_source = el("selPwm").value;
+  state.fan_source = el("selFan").value;
+  var r = await fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(state)
+  });
+  var s = await r.json();
+  if (s.ok) { dirty = false; toast("Settings saved"); poll(); }
+  else { toast("Invalid settings: " + (s.error || "")); }
+}
+
+poll();
+setInterval(poll, 3000);
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AdaFanControl/1.0"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/status":
+            self._send(200, build_status())
+        elif path == "/health":
+            self._send(200, {"ok": True})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            self._send(400, {"ok": False, "error": "invalid JSON"})
+            return
+
+        if path == "/api/config":
+            if not isinstance(payload, dict):
+                self._send(400, {"ok": False, "error": "expected an object"})
+                return
+            # validate chosen sensor ids against what is actually detected
+            sensors = get_sensors()
+            for key, bucket in (("temp_source", "temps"),
+                                ("pwm_source", "pwms"),
+                                ("fan_source", "fans")):
+                v = payload.get(key)
+                if isinstance(v, str) and v != "":
+                    if not any(s["id"] == v for s in sensors[bucket]):
+                        self._send(400, {"ok": False,
+                                         "error": "unknown sensor for " + key})
+                        return
+            try:
+                cfg = save_config(payload)
+            except Exception as exc:
+                self._send(500, {"ok": False, "error": str(exc)})
+                return
+            self._send(200, {"ok": True, "config": cfg})
+        elif path == "/api/fan":
+            try:
+                duty = int(round(float(payload.get("duty", 0))))
+            except Exception:
+                self._send(400, {"ok": False, "error": "duty must be a number"})
+                return
+            sensors = get_sensors()
+            _tsel, psel, _fsel = resolve_sources(load_config(), sensors)
+            if psel is None:
+                self._send(200, {"ok": False, "error": "no PWM output found"})
+                return
+            try:
+                with FAN_LOCK:
+                    FAN.set_duty(psel, duty)
+                self._send(200, {"ok": True, "duty": max(0, min(100, duty))})
+            except FanError as exc:
+                self._send(200, {"ok": False, "error": str(exc)})
+        elif path == "/api/rescan":
+            sensors = get_sensors(force=True)
+            self._send(200, {"ok": True,
+                             "temps": len(sensors["temps"]),
+                             "pwms": len(sensors["pwms"]),
+                             "fans": len(sensors["fans"])})
+        else:
+            self._send(404, {"error": "not found"})
+
+
+def build_status():
+    cfg = load_config()
+    sensors = get_sensors()
+    tsel, psel, fsel = resolve_sources(cfg, sensors)
+    temp = read_sensor_temp(tsel)
+    if temp is None and cfg["mode"] == "auto":
+        for s in sensors["temps"]:
+            temp = read_sensor_temp(s)
+            if temp is not None:
+                tsel = s
+                break
+    rpm = read_sensor_rpm(fsel) if fsel else None
+
+    temps_out = []
+    for s in sensors["temps"]:
+        temps_out.append({
+            "id": s["id"], "chip": s["chip"], "label": s["label"],
+            "value": read_sensor_temp(s),
+        })
+    pwms_out = []
+    for s in sensors["pwms"]:
+        pwms_out.append({
+            "id": s["id"], "chip": s["chip"],
+            "value": read_int(s["path"]) if s.get("path") else None,
+            "enable": read_str(s.get("enable_path")) if s.get("enable_path") else None,
+        })
+    fans_out = []
+    for s in sensors["fans"]:
+        fans_out.append({
+            "id": s["id"], "chip": s["chip"], "label": s["label"],
+            "value": read_sensor_rpm(s),
+        })
+    chips = sorted(set([s["chip"] for s in sensors["temps"]] +
+                       [s["chip"] for s in sensors["pwms"]] +
+                       [s["chip"] for s in sensors["fans"]]))
+
+    with FAN_LOCK:
+        applied = FAN.applied
+        pwm_error = FAN.error
+        manual = FAN.manual
+    run_error = get_run_error()
+    error = pwm_error or run_error
+
+    return {
+        "mode": cfg["mode"],
+        "manual_duty": cfg["manual_duty"],
+        "curve": cfg["curve"],
+        "min_duty": cfg["min_duty"],
+        "damping": cfg["damping"],
+        "failsafe_duty": cfg["failsafe_duty"],
+        "temp": temp,
+        "duty": applied,
+        "rpm": rpm,
+        "pwm_manual": manual,
+        "sources": {
+            "temp": tsel["id"] if tsel else None,
+            "temp_label": (tsel["chip"] + " \u00b7 " + (tsel["label"] or tsel["id"]))
+                          if tsel else None,
+            "pwm": psel["id"] if psel else None,
+            "fan": fsel["id"] if fsel else None,
+        },
+        "sensors": {"temps": temps_out, "pwms": pwms_out, "fans": fans_out,
+                    "chips": chips},
+        "error": error,
+        "simulate": SIMULATE,
+        "history": [[round(t - START_TIME, 1), temp_, duty_, rpm_]
+                    for (t, temp_, duty_, rpm_) in list(HISTORY)],
+    }
+
+
+# ---------------------------------------------------------------- main
+
+
+def main():
+    stop = threading.Event()
+
+    def is_running():
+        return not stop.is_set()
+
+    try:
+        if not os.path.exists(CONFIG_PATH):
+            save_config(default_config())
+    except Exception:
+        pass
+
+    get_sensors(force=True)
+    worker = threading.Thread(target=daemon_loop, args=(is_running,), daemon=True)
+    worker.start()
+
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+
+    def _shutdown(signum, frame):
+        stop.set()
+        threading.Thread(target=server.shutdown).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    mode = "SIMULATION (no hardware)" if SIMULATE else "live"
+    print("ada-fan-control listening on port " + str(PORT) + " [" + mode + "]",
+          flush=True)
+    sensors = get_sensors()
+    print("sensors: " + str(len(sensors["temps"])) + " temps, " +
+          str(len(sensors["pwms"])) + " pwm outputs, " +
+          str(len(sensors["fans"])) + " fan inputs (sysfs root " + SYS_ROOT + ")",
+          flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        stop.set()
+        FAN.restore_auto()
+
+
+if __name__ == "__main__":
+    main()
